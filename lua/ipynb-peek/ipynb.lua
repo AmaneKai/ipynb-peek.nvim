@@ -99,6 +99,56 @@ local function normalize_outputs(outputs)
   return out
 end
 
+-- \n \r \v \f, FS GS RS, and 0xc2 / 0xe2, the first bytes of U+0085 and U+2028/2029
+local LINE_BREAK_LEAD = "[\n\r\11\12\28-\30\194\226]"
+local SPLIT_MIMES = { ["application/javascript"] = true, ["image/svg+xml"] = true }
+
+--- Python's `str.splitlines(keepends=True)`, which nbformat uses for multiline strings.
+local function split_lines(str)
+  local out, start, pos = {}, 1, 1
+  while true do
+    local i = str:find(LINE_BREAK_LEAD, pos)
+    if not i then
+      break
+    end
+    local lead, stop = str:byte(i), i
+    if lead == 0x0d then
+      stop = str:byte(i + 1) == 0x0a and i + 1 or i
+    elseif lead == 0xc2 then -- U+0085
+      stop = str:byte(i + 1) == 0x85 and i + 1 or nil
+    elseif lead == 0xe2 then -- U+2028, U+2029
+      local last = str:byte(i + 2)
+      stop = str:byte(i + 1) == 0x80 and (last == 0xa8 or last == 0xa9) and i + 2 or nil
+    end
+    if stop then
+      out[#out + 1] = str:sub(start, stop)
+      start = stop + 1
+    end
+    pos = (stop or i) + 1
+  end
+  if start <= #str then
+    out[#out + 1] = str:sub(start)
+  end
+  return out
+end
+
+local function split_output_lines(output)
+  if type(output) ~= "table" then
+    return
+  end
+  if output.output_type == "stream" then
+    if type(output.text) == "string" then
+      output.text = split_lines(output.text)
+    end
+  elseif output.output_type == "execute_result" or output.output_type == "display_data" then
+    for mime, value in pairs(output.data) do
+      if type(value) == "string" and (vim.startswith(mime, "text/") or SPLIT_MIMES[mime]) then
+        output.data[mime] = split_lines(value)
+      end
+    end
+  end
+end
+
 --- Decodes `.ipynb` JSON text into a normalized nbformat v4.5 table.
 function M.decode_notebook(raw_json)
   if raw_json == nil or vim.trim(tostring(raw_json)) == "" then
@@ -404,6 +454,9 @@ function M.update_cell_outputs(bufnr, index, execution_count, outputs)
   local prev = state.cells[pos]
   local new_ec = execution_count ~= nil and execution_count or vim.NIL
   local new_outputs = normalize_outputs(outputs)
+  for _, output in ipairs(new_outputs) do
+    split_output_lines(output)
+  end
 
   local changed = prev == nil
     or prev.execution_count ~= new_ec
