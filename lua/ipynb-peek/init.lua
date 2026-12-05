@@ -146,16 +146,20 @@ local function require_server_ready()
 end
 
 function M.run_cell(advance)
-  if not require_server_ready() then
-    return
-  end
   local bufnr = vim.api.nvim_get_current_buf()
   local line = vim.api.nvim_win_get_cursor(0)[1]
   local parsed, lines = cells.snapshot(bufnr)
-  if warn_if_unparseable(parsed) then
+  local index, cell = cells.cell_index_at(parsed, line)
+  -- stepping over a markdown or raw cell runs nothing, so it needs no server
+  if advance and cell and cell.cell_type ~= "code" then
+    if cells.cell_after(parsed, index) then
+      cells.jump_to_cell_in_window(nil, bufnr, index + 1, 1, false)
+    end
     return
   end
-  local index, cell = cells.cell_index_at(parsed, line)
+  if not require_server_ready() or warn_if_unparseable(parsed) then
+    return
+  end
   if index == nil then
     vim.notify("[ipynb-peek] cursor is not inside a cell", vim.log.levels.WARN)
     return

@@ -126,6 +126,29 @@ describe("M.jump_to_cell", function()
   end)
 end)
 
+describe("M.run_cell_and_advance", function()
+  local mixed = {
+    "# %% [markdown]",
+    "# Title",
+    "# %%",
+    "x = 1",
+    "# %% [raw]",
+    "raw text",
+    "# %% [markdown]",
+    "# End",
+  }
+
+  it("steps over markdown and raw cells without a session", function()
+    make_buffer(mixed, vim.fn.tempname() .. ".ipynb")
+    vim.api.nvim_win_set_cursor(0, { 2, 0 })
+    M.run_cell_and_advance()
+    assert.are.equal(4, vim.api.nvim_win_get_cursor(0)[1])
+    vim.api.nvim_win_set_cursor(0, { 6, 0 })
+    M.run_cell_and_advance()
+    assert.are.equal(8, vim.api.nvim_win_get_cursor(0)[1])
+  end)
+end)
+
 describe("M.open / M.close regressions", function()
   before_each(function()
     M.close()
