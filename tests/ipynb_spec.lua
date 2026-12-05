@@ -147,8 +147,32 @@ describe("ipynb pure Lua reader/writer", function()
     local saved = table.concat(vim.fn.readfile(tmp), "\n")
     local decoded = vim.json.decode(saved)
     assert.are.equal(1, decoded.cells[1].execution_count)
-    assert.are.equal("ok\n", decoded.cells[1].outputs[1].text)
+    assert.are.same({ "ok\n" }, decoded.cells[1].outputs[1].text)
     assert.are.equal("c0", decoded.cells[1].id)
+    os.remove(tmp)
+  end)
+
+  it("stores kernel outputs as nbformat line lists", function()
+    local tmp = vim.fn.tempname() .. ".ipynb"
+    local bufnr = vim.api.nvim_create_buf(false, false)
+    vim.api.nvim_set_current_buf(bufnr)
+    ipynb.read_buffer(bufnr, tmp)
+    vim.api.nvim_buf_set_lines(bufnr, 0, -1, false, { "# %%", "print(1)" })
+    ipynb.update_cell_outputs(bufnr, 0, 1, {
+      { output_type = "stream", name = "stdout", text = "one\r\ntwo\rthree" },
+      {
+        output_type = "display_data",
+        metadata = {},
+        data = { ["text/html"] = "<b>\nbold</b>", ["image/png"] = "aGk=\n" },
+      },
+    })
+    ipynb.write_buffer(bufnr, tmp)
+
+    local decoded = vim.json.decode(table.concat(vim.fn.readfile(tmp), "\n"))
+    local outputs = decoded.cells[1].outputs
+    assert.are.same({ "one\r\n", "two\r", "three" }, outputs[1].text)
+    assert.are.same({ "<b>\n", "bold</b>" }, outputs[2].data["text/html"])
+    assert.are.equal("aGk=\n", outputs[2].data["image/png"])
     os.remove(tmp)
   end)
 end)
