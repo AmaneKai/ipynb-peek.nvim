@@ -56,7 +56,7 @@ local function scan_target(parsed, line, direction, predicate)
       end
     end
   else
-    for index = (current or #parsed) - 1, 0, -1 do
+    for index = (current or 0) - 1, 0, -1 do
       if predicate(index) then
         return parsed[index + 1].start_line
       end
