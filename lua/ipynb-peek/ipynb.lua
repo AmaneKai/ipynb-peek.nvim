@@ -161,7 +161,10 @@ function M.decode_notebook(raw_json)
   end
   local ok, nb = pcall(vim.json.decode, raw_json)
   if not ok or type(nb) ~= "table" then
-    error("invalid .ipynb JSON: " .. tostring(nb))
+    error("invalid .ipynb JSON: " .. tostring(nb), 0)
+  end
+  if type(nb.cells) ~= "table" then
+    error("no cells list (only nbformat 4 is supported)", 0)
   end
   nb.nbformat = type(nb.nbformat) == "number" and nb.nbformat or 4
   nb.nbformat_minor = type(nb.nbformat_minor) == "number" and nb.nbformat_minor or 5
@@ -520,26 +523,7 @@ local function atomic_write(path, content)
   end
 end
 
-function M.read_buffer(bufnr, path)
-  local raw = ""
-  if type(path) == "string" and path ~= "" and vim.fn.filereadable(path) == 1 then
-    local ok, file_lines = pcall(vim.fn.readfile, path)
-    if ok and file_lines then
-      raw = table.concat(file_lines, "\n")
-    end
-  end
-
-  local ok, nb = pcall(M.decode_notebook, raw)
-  if not ok then
-    vim.notify("[ipynb-peek] " .. tostring(nb), vim.log.levels.ERROR)
-    return
-  end
-
-  local lines, state = M.to_lines(nb)
-  if #lines == 0 then
-    lines = { "# %%", "" }
-  end
-
+local function load_lines(bufnr, lines)
   local prev_modifiable = vim.bo[bufnr].modifiable
   local prev_undolevels = vim.bo[bufnr].undolevels
   vim.bo[bufnr].modifiable = true
@@ -547,6 +531,58 @@ function M.read_buffer(bufnr, path)
   vim.api.nvim_buf_set_lines(bufnr, 0, -1, false, lines)
   vim.bo[bufnr].undolevels = prev_undolevels
   vim.bo[bufnr].modifiable = prev_modifiable
+end
+
+--- Shows the file as plain text; write_buffer refuses to save while
+--- b:ipynb_read_error is set, so the original bytes stay on disk.
+local function show_unreadable(bufnr, path, file_lines, err)
+  vim.b[bufnr].ipynb_read_error = tostring(err)
+  vim.b[bufnr].ipynb_state = nil
+  local lines = {}
+  for i, line in ipairs(file_lines or {}) do
+    -- readfile() hands NUL bytes back as newlines, which the API rejects.
+    lines[i] = (line:gsub("\n", "\0"))
+  end
+  load_lines(bufnr, lines)
+  vim.bo[bufnr].filetype = "json"
+  vim.bo[bufnr].modified = false
+  vim.notify(
+    string.format(
+      "[ipynb-peek] %s could not be read as a notebook (%s); showing its text, saving is off",
+      vim.fn.fnamemodify(path, ":~:."),
+      tostring(err)
+    ),
+    vim.log.levels.ERROR
+  )
+end
+
+function M.read_buffer(bufnr, path)
+  local raw = ""
+  local file_lines
+  -- filereadable() is 0 for a file without read permission; it must not open as a new notebook
+  if type(path) == "string" and path ~= "" and uv.fs_stat(path) then
+    local ok, read = pcall(vim.fn.readfile, path)
+    if not ok then
+      show_unreadable(bufnr, path, nil, read)
+      return
+    end
+    file_lines = read
+    raw = table.concat(read, "\n")
+  end
+
+  local ok, nb = pcall(M.decode_notebook, raw)
+  if not ok then
+    show_unreadable(bufnr, path, file_lines, nb)
+    return
+  end
+  vim.b[bufnr].ipynb_read_error = nil
+
+  local lines, state = M.to_lines(nb)
+  if #lines == 0 then
+    lines = { "# %%", "" }
+  end
+
+  load_lines(bufnr, lines)
 
   vim.b[bufnr].ipynb_state = state
   vim.bo[bufnr].filetype = "python"
@@ -561,6 +597,13 @@ end
 function M.write_buffer(bufnr, path)
   if type(path) ~= "string" or path == "" then
     vim.notify("[ipynb-peek] cannot write unnamed .ipynb buffer", vim.log.levels.ERROR)
+    return
+  end
+  if vim.b[bufnr].ipynb_read_error then
+    vim.notify(
+      "[ipynb-peek] not saving: this buffer holds the raw text of a file that could not be read as a notebook",
+      vim.log.levels.ERROR
+    )
     return
   end
   local lines = vim.api.nvim_buf_get_lines(bufnr, 0, -1, false)

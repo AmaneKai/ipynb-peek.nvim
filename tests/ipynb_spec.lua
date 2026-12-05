@@ -301,3 +301,25 @@ describe("ipynb cell metadata the marker shows", function()
     os.remove(path)
   end)
 end)
+
+describe("ipynb files that cannot be read as notebooks", function()
+  for name, text in pairs({
+    ["truncated JSON"] = '{\n "cells": [\n',
+    ["an nbformat 3 file"] = '{"nbformat": 3, "worksheets": []}\n',
+  }) do
+    it("shows the text of " .. name .. " and refuses to save over it", function()
+      local path = vim.fn.tempname() .. ".ipynb"
+      vim.fn.writefile(vim.split(text, "\n", { plain = true }), path, "b")
+      local bufnr = vim.api.nvim_create_buf(false, false)
+      vim.api.nvim_buf_set_name(bufnr, path)
+      vim.api.nvim_set_current_buf(bufnr)
+      ipynb.read_buffer(bufnr, path)
+      assert.are.same(vim.fn.readfile(path), vim.api.nvim_buf_get_lines(bufnr, 0, -1, false))
+      vim.api.nvim_buf_set_lines(bufnr, -1, -1, false, { "x = 1" })
+      ipynb.write_buffer(bufnr, path)
+      assert.are.equal(text, table.concat(vim.fn.readfile(path, "b"), "\n"))
+      vim.api.nvim_buf_delete(bufnr, { force = true })
+      os.remove(path)
+    end)
+  end
+end)
