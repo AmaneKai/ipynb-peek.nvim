@@ -210,6 +210,7 @@ class NotebookSession:
         self._stdin_thread: threading.Thread | None = None
         self._running_msgs: dict[str, dict[str, Any]] = {}
         self._pending_clear: set[int] = set()
+        self._display_outputs: dict[str, list[dict[str, Any]]] = {}
         self._inspect_waiters: dict[str, tuple[threading.Event, list[str]]] = {}
 
         self._emit_fn = emit_fn or self._default_emit
@@ -529,6 +530,7 @@ class NotebookSession:
             self._kc = self._km = None
             self._running_msgs.clear()
             self._pending_clear.clear()
+            self._display_outputs.clear()
             waiters = list(self._inspect_waiters.values())
             self._inspect_waiters.clear()
         for evt, _chunks in waiters:
@@ -551,6 +553,7 @@ class NotebookSession:
             running = list(self._running_msgs.values())
             self._running_msgs.clear()
             self._pending_clear.clear()
+            self._display_outputs.clear()
             waiters = list(self._inspect_waiters.values())
             self._inspect_waiters.clear()
             kc = self._kc
@@ -718,7 +721,47 @@ class NotebookSession:
         if msg_type == "execute_result":
             entry["execution_count"] = content.get("execution_count")
         self.cells[idx]["outputs"].append(entry)
+        display_id = (content.get("transient") or {}).get("display_id")
+        if isinstance(display_id, str):
+            self._track_display_output(display_id, entry)
         self._broadcast_cell(idx)
+
+    def _track_display_output(self, display_id: str, entry: dict[str, Any]) -> None:
+        """Track an output by display_id; forget ones no cell holds so re-runs do not pile up."""
+        attached = {id(out) for cell in self.cells for out in cell["outputs"]}
+        tracked: dict[str, list[dict[str, Any]]] = {}
+        for known_id, outs in self._display_outputs.items():
+            kept = [out for out in outs if id(out) in attached]
+            if kept:
+                tracked[known_id] = kept
+        tracked.setdefault(display_id, []).append(entry)
+        self._display_outputs = tracked
+
+    def _on_iopub_update_display(self, content: dict[str, Any], running_idx: int | None) -> None:
+        display_id = (content.get("transient") or {}).get("display_id")
+        if not isinstance(display_id, str):
+            return
+        targets = {id(out) for out in self._display_outputs.get(display_id, ())}
+        if not targets:
+            return
+        for idx, cell in enumerate(self.cells):
+            hits = [out for out in cell["outputs"] if id(out) in targets]
+            if not hits:
+                continue
+            for out in hits:
+                out["data"] = content.get("data") or {}
+                out["metadata"] = content.get("metadata") or {}
+            # The running cell reports its outputs once it goes idle.
+            if idx != running_idx:
+                self.emit(
+                    {
+                        "type": "cell_outputs",
+                        "index": idx,
+                        "execution_count": cell.get("execution_count"),
+                        "outputs": list(cell["outputs"]),
+                    }
+                )
+            self._broadcast_cell(idx)
 
     def _on_iopub_error(self, idx: int, content: dict[str, Any]) -> None:
         self._flush_pending_clear(idx)
@@ -752,6 +795,10 @@ class NotebookSession:
 
         with self.lock:
             run_info = self._running_msgs.get(parent_id)
+            if msg_type == "update_display_data":
+                # Targets are found by display_id, so a finished parent cell is fine.
+                self._on_iopub_update_display(content, run_info["index"] if run_info else None)
+                return
             if run_info is None:
                 return
             idx = run_info["index"]
