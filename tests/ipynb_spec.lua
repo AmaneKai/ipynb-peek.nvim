@@ -283,3 +283,21 @@ describe("ipynb cell attachments", function()
     os.remove(path)
   end)
 end)
+
+describe("ipynb cell metadata the marker shows", function()
+  it("keeps editable, deletable and an empty tag list the marker leaves alone", function()
+    local path = vim.fn.tempname() .. ".ipynb"
+    local metadata = { editable = true, deletable = true, tags = {} }
+    local original = ipynb.encode_notebook({
+      cells = { { id = "c0", cell_type = "code", metadata = metadata, source = { "x = 1" } } },
+    })
+    vim.fn.writefile(vim.split(original, "\n", { plain = true }), path, "b")
+    local bufnr = vim.api.nvim_create_buf(false, false)
+    vim.api.nvim_set_current_buf(bufnr)
+    ipynb.read_buffer(bufnr, path)
+    ipynb.write_buffer(bufnr, path)
+    assert.are.equal(original, table.concat(vim.fn.readfile(path, "b"), "\n"))
+    vim.api.nvim_buf_delete(bufnr, { force = true })
+    os.remove(path)
+  end)
+end)

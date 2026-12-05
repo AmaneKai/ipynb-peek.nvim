@@ -294,16 +294,20 @@ local function build_nb_cell(cell, source, prev, used_ids)
   if prev and type(prev.metadata) == "table" and not is_empty_table(prev.metadata) then
     meta = vim.deepcopy(prev.metadata)
   end
-  meta.tags = #cell.tags > 0 and vim.deepcopy(cell.tags) or nil
-  if cell.editable == false then
-    meta.editable = false
-  else
-    meta.editable = nil
+  -- Change only what the marker changed; it never shows editable=true or tags=[].
+  local shown_tags = {}
+  for _, tag in ipairs(type(meta.tags) == "table" and meta.tags or {}) do
+    shown_tags[#shown_tags + 1] = tostring(tag)
   end
-  if cell.deletable == false then
-    meta.deletable = false
-  else
-    meta.deletable = nil
+  if not vim.deep_equal(shown_tags, cell.tags) then
+    meta.tags = #cell.tags > 0 and vim.deepcopy(cell.tags) or nil
+  end
+  for _, key in ipairs({ "editable", "deletable" }) do
+    if cell[key] == false then
+      meta[key] = false
+    elseif meta[key] == false then
+      meta[key] = nil
+    end
   end
 
   local cell_id = prev and prev.id or nil
