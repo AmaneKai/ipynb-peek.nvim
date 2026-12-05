@@ -668,6 +668,22 @@ function M.setup_autocmds()
       M.write_buffer(args.buf, args.match)
     end,
   })
+  -- A notebook is JSON written from the whole buffer, so lines cannot be
+  -- appended to one or saved as one on their own.
+  vim.api.nvim_create_autocmd({ "FileAppendCmd", "FileWriteCmd" }, {
+    group = format_aug,
+    pattern = "*.ipynb",
+    callback = function(args)
+      vim.notify(
+        string.format(
+          "[ipynb-peek] not written: %s takes the whole notebook, not %s",
+          vim.fn.fnamemodify(args.match, ":~:."),
+          args.event == "FileAppendCmd" and "appended lines" or "a range of lines"
+        ),
+        vim.log.levels.ERROR
+      )
+    end,
+  })
 end
 
 return M
