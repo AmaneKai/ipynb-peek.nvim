@@ -17,7 +17,12 @@ local function scan_quoted_token(list, start_idx)
       table.insert(buf, list:sub(j + 1, j + 1))
       j = j + 2
     elseif ch == quote then
-      return table.concat(buf), j + 1
+      -- format_marker writes tags as JSON strings
+      local ok, decoded = false, nil
+      if quote == '"' then
+        ok, decoded = pcall(vim.json.decode, list:sub(start_idx, j))
+      end
+      return ok and type(decoded) == "string" and decoded or table.concat(buf), j + 1
     else
       table.insert(buf, ch)
       j = j + 1
@@ -28,17 +33,20 @@ end
 
 --- Scans quoted tag strings inside `tags=[...]` in a single pass so mixed
 --- quotes and embedded apostrophes/quotes preserve exact order and values.
+--- Also returns `line` without the list, so a tag cannot pass for an attribute.
 local function parse_tags(line)
   local tags = {}
-  local list = line:match("tags%s*=%s*%[(.-)%]")
-  if not list then
-    return tags
+  local open_at, list_start = line:find("tags%s*=%s*%[")
+  if not open_at then
+    return tags, line
   end
-  local i, len = 1, #list
+  local i, len = list_start + 1, #line
   while i <= len do
-    local ch = list:sub(i, i)
-    if ch == '"' or ch == "'" then
-      local tok, next_i = scan_quoted_token(list, i)
+    local ch = line:sub(i, i)
+    if ch == "]" then
+      return tags, line:sub(1, open_at - 1) .. line:sub(i + 1)
+    elseif ch == '"' or ch == "'" then
+      local tok, next_i = scan_quoted_token(line, i)
       if tok ~= nil then
         table.insert(tags, tok)
       end
@@ -47,7 +55,7 @@ local function parse_tags(line)
       i = i + 1
     end
   end
-  return tags
+  return {}, line
 end
 
 --- Extracts a marker-line boolean attribute (`editable=false` / `deletable=false`)
@@ -83,12 +91,13 @@ function M.parse_lines(lines)
       end
       local is_md = rest:match("^%s*%[markdown%]") ~= nil
       local is_raw = rest:match("^%s*%[raw%]") ~= nil
+      local tags, attrs = parse_tags(rest)
       current = {
         start_line = line_number,
         cell_type = is_md and "markdown" or (is_raw and "raw" or "code"),
-        tags = parse_tags(rest),
-        editable = parse_bool_attr(rest, "editable"),
-        deletable = parse_bool_attr(rest, "deletable"),
+        tags = tags,
+        editable = parse_bool_attr(attrs, "editable"),
+        deletable = parse_bool_attr(attrs, "deletable"),
       }
     end
   end
