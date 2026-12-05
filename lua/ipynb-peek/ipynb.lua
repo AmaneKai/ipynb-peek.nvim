@@ -587,6 +587,11 @@ function M.read_buffer(bufnr, path)
   vim.b[bufnr].ipynb_state = state
   vim.bo[bufnr].filetype = "python"
   vim.bo[bufnr].modified = false
+  -- BufReadCmd skips Vim's check, so the first edit gives no W10 warning otherwise.
+  -- A new notebook that is not on disk yet stays writable.
+  if file_lines and vim.fn.filewritable(path) == 0 then
+    vim.bo[bufnr].readonly = true
+  end
   cells.invalidate(bufnr)
 end
 

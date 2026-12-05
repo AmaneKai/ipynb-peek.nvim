@@ -302,6 +302,19 @@ describe("ipynb cell metadata the marker shows", function()
   end)
 end)
 
+describe("ipynb files that cannot be written", function()
+  it("opens them 'readonly', like Vim opens other files", function()
+    local path = vim.fn.tempname() .. ".ipynb"
+    vim.fn.writefile({ '{"cells": []}' }, path)
+    vim.fn.setfperm(path, "r--r--r--")
+    local bufnr = vim.api.nvim_create_buf(false, false)
+    ipynb.read_buffer(bufnr, path)
+    assert.is_true(vim.bo[bufnr].readonly)
+    vim.api.nvim_buf_delete(bufnr, { force = true })
+    os.remove(path)
+  end)
+end)
+
 describe("ipynb files that cannot be read as notebooks", function()
   for name, text in pairs({
     ["truncated JSON"] = '{\n "cells": [\n',
