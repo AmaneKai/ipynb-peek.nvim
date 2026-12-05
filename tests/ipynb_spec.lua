@@ -253,3 +253,33 @@ describe("ipynb empty notebooks", function()
     os.remove(path)
   end)
 end)
+
+describe("ipynb cell attachments", function()
+  it("keeps them on an unchanged save", function()
+    local png = { ["image/png"] = "iVBORw0KGgo=" }
+    local path = vim.fn.tempname() .. ".ipynb"
+    local original = vim.json.encode({
+      nbformat = 4,
+      nbformat_minor = 5,
+      metadata = vim.empty_dict(),
+      cells = {
+        {
+          id = "m0",
+          cell_type = "markdown",
+          metadata = vim.empty_dict(),
+          attachments = { ["image.png"] = png },
+          source = { "![img](attachment:image.png)" },
+        },
+      },
+    })
+    vim.fn.writefile(vim.split(original, "\n", { plain = true }), path, "b")
+    local bufnr = vim.api.nvim_create_buf(false, false)
+    vim.api.nvim_set_current_buf(bufnr)
+    ipynb.read_buffer(bufnr, path)
+    ipynb.write_buffer(bufnr, path)
+    local saved = vim.json.decode(table.concat(vim.fn.readfile(path, "b"), "\n"))
+    assert.are.same({ ["image.png"] = png }, saved.cells[1].attachments)
+    vim.api.nvim_buf_delete(bufnr, { force = true })
+    os.remove(path)
+  end)
+end)

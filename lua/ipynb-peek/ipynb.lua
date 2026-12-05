@@ -232,6 +232,8 @@ function M.to_lines(nb)
         metadata = clone_dict(cell.metadata),
         outputs = cell_type == "code" and normalize_outputs(cell.outputs) or nil,
         execution_count = cell_type == "code" and ec or nil,
+        attachments = cell_type ~= "code" and type(cell.attachments) == "table"
+          and clone_dict(cell.attachments) or nil,
         source = source,
       })
     end
@@ -321,6 +323,8 @@ local function build_nb_cell(cell, source, prev, used_ids)
     local ec = prev and prev.execution_count or vim.NIL
     entry.execution_count = ec == nil and vim.NIL or ec
     entry.outputs = prev and normalize_outputs(prev.outputs) or {}
+  elseif prev and type(prev.attachments) == "table" then
+    entry.attachments = as_json_object(vim.deepcopy(prev.attachments))
   end
   return entry
 end
@@ -430,6 +434,8 @@ function M.encode_notebook(nb)
       if c.cell_type == "code" then
         c.execution_count = cell.execution_count ~= nil and cell.execution_count or vim.NIL
         c.outputs = normalize_outputs(cell.outputs)
+      elseif type(cell.attachments) == "table" then
+        c.attachments = as_json_object(cell.attachments)
       end
       normalized.cells[#normalized.cells + 1] = c
     end
