@@ -1,52 +1,99 @@
 # ipynb-peek.nvim
 
-Zero-bloat, single-plugin Neovim `.ipynb` runner, live SSR preview, and static Python AST dataflow/stale-cell engine — engineered to run smoothly on 15-year-old hardware (2 GB RAM, dual-core CPU, no WebGL, any terminal).
+Edit and run `.ipynb` notebooks in Neovim, with a live preview in your browser.
 
-- **Zero Node.js / npm / bundlers** — pure Lua + Python 3 stdlib backend.
-- **Zero Neovim runtime dependencies** — native pure-Lua `.ipynb` ↔ `# %%` `BufReadCmd`/`BufWriteCmd` (no `jupytext.vim` or `jupytext` CLI).
-- **Zero extra Python packages** — uses Python 3 stdlib + the `jupyter_client`/`ipykernel` you already have (optional `pygments` & `latex2mathml` with clean built-in fallbacks).
-- **Featherweight frontend (< 2 KB vanilla JS)** — Server-Sent Events (`EventSource`) + server-side rendered HTML + CSS `prefers-color-scheme` and `@media print`.
-- **Static AST stale-cell & DAG engine** — highlights stale cells live as you type, clears staleness automatically on undo, runs minimal upstream/downstream slices, and audits notebooks for out-of-order execution.
+The plugin also finds **stale cells**. A cell is stale when its code, or code that it depends on, changed after its last run.
 
-## Installation
+## Features
 
-### lazy.nvim
+- **Edit notebooks as text.** Neovim shows an `.ipynb` file as `# %%` cells and saves it back as `.ipynb`.
+- **See a live preview.** The browser follows your edits, your cursor and the cell outputs.
+- **Find stale cells.** The plugin reads your Python code without running it.
+- **Run only what you need.** Run one cell, all cells, or the cells that depend on each other.
+- **Stay small.** You do not need Node.js, `jupytext` or other Neovim plugins.
 
-```lua
-{ "AmaneKai/ipynb-peek.nvim", opts = {} }
-```
+## Requirements
 
-No build step, no external plugin dependencies, no `node_modules`.
+- Neovim 0.10 or later
+- Python 3
+- `jupyter_client` and `ipykernel`, to run code (`pip install ipykernel`)
 
-## Architecture
+Optional: `pygments` adds code colors. `latex2mathml` improves math display.
 
-```text
-  ┌──────────────────────────┐        stdio NDJSON        ┌──────────────────────────────┐
-  │         Neovim           │ ◄────────────────────────► │      python/server.py        │
-  │                          │                            │  ThreadingHTTPServer + SSE   │
-  │  ipynb.lua (BufReadCmd / │  render / sync / execute   │  dag.py   (AST dataflow)     │
-  │             BufWriteCmd) │  dag_query / export        │  render.py (SSR HTML/MD)     │
-  │  cells.lua / status.lua  │  cell_outputs / dag_status │  jupyter_client (lazy)       │
-  └──────────────────────────┘                            └──────────────┬───────────────┘
-                                                                         │ SSE + SSR HTML
-                                                                         ▼
-                                                                Any browser (<2 KB JS)
-```
+## Quick start
+
+1. Install the plugin with [lazy.nvim](https://github.com/folke/lazy.nvim):
+
+   ```lua
+   { "AmaneKai/ipynb-peek.nvim", opts = {} }
+   ```
+
+2. Check your setup with `:checkhealth ipynb-peek`.
+3. Open a notebook: `nvim notebook.ipynb`.
+4. Start the preview with `<leader>jo`.
+5. Move the cursor into a code cell. Run it with `<leader>jr`.
+
+## How it works
+
+Neovim starts one Python process, the server. The server sends HTML to your browser and sends your code to the Jupyter kernel (the program that runs the code).
+
+![Neovim talks to server.py. The server talks to the Jupyter kernel and the browser, and uses dag.py and render.py.](docs/architecture.svg)
+
+- Neovim and the server exchange one JSON message per line.
+- The server updates the browser with Server-Sent Events (SSE), a one-way live stream.
+- The server accepts connections only from your computer (`127.0.0.1`). The preview address contains a secret token.
+
+## Commands
+
+| Command | Key | Action |
+| --- | --- | --- |
+| **Preview** | | |
+| `:IpynbPeekOpen` | `<leader>jo` | Start the server and open the preview |
+| `:IpynbPeekClose` | `<leader>jc` | Stop the server and the kernel |
+| **Run** | | |
+| `:IpynbPeekRunCell` | `<leader>jr` | Run the current cell |
+| `:IpynbPeekRunCellAndAdvance` | `<leader>jn` | Run the current cell and go to the next cell |
+| `:IpynbPeekRunAll` | `<leader>jR` | Run all code cells, except cells tagged `skip-run-all` |
+| `:IpynbPeekRunAffected` | `<leader>ja` | Run the current cell and all cells that depend on it |
+| `:IpynbPeekRunSlice` | `<leader>js` | Run the current cell and only the cells that it needs |
+| **Inspect** | | |
+| `:IpynbPeekDeps` | `<leader>jd` | Show what the cell needs and what uses it |
+| `:IpynbPeekAudit` | `<leader>jA` | Find problems that can change results on a new run |
+| `:IpynbPeekOutline` | | List headings and code cells |
+| `:IpynbPeekVariables` | | List kernel variables |
+| **Kernel** | | |
+| `:IpynbPeekRestartKernel` | `<leader>jK` | Restart the kernel |
+| `:IpynbPeekInterruptKernel` | `<leader>ji` | Stop the running code |
+| `:IpynbPeekSelectKernel` | | Choose another kernel |
+| **Move and export** | | |
+| `:IpynbPeekNextCodeCell` | `<leader>jj` | Go to the next code cell |
+| `:IpynbPeekPreviousCodeCell` | `<leader>jk` | Go to the previous code cell |
+| `:IpynbPeekGotoCell [n]` | `<leader>jg` | Go to cell number `n`, starting at 1 |
+| `:IpynbPeekExport {html\|report\|pdf} [path]` | | Export the notebook. `pdf` opens the print window |
+
+### Motions and text objects
+
+| Key | Action |
+| --- | --- |
+| `ic` / `ac` | Select inside the cell / the whole cell |
+| `]c` / `[c` | Go to the next / previous cell |
+| `]e` / `[e` | Go to the next / previous cell with an error |
+| `]s` / `[s` | Go to the next / previous stale cell |
 
 ## Configuration
 
-All fields are optional; defaults shown below:
+All settings are optional. These are the defaults:
 
 ```lua
 require("ipynb-peek").setup({
-  python = nil,              -- explicit Python binary path (defaults to python3 / python)
-  debounce_ms = 60,
+  python = nil,              -- path to Python; nil uses python3, then python
+  browser = "default",       -- "default", a command such as { "surf" }, or false (SSH)
+  inline_status = true,      -- show run and stale marks in the buffer
+  text_objects = {},         -- false turns off the motions and text objects
+  debounce_ms = 60,          -- the *_ms settings are delays in milliseconds
   cursor_debounce_ms = 50,
   sync_debounce_ms = 150,
   startup_timeout_ms = 10000,
-  inline_status = true,      -- sign-column icons (● ✓ ✗ ~) + virtual text ("[2] 0.4s  ⚠ stale (← #1: lr)")
-  browser = "default",       -- "default" (vim.ui.open), { "surf" } (custom command), or false (headless/SSH)
-  text_objects = {},         -- false to disable; defaults: ic/ac, ]c/[c, ]e/[e, ]s/[s
   keymaps = {
     open = "<leader>jo",
     close = "<leader>jc",
@@ -66,68 +113,42 @@ require("ipynb-peek").setup({
 })
 ```
 
-## Commands & Motions
-
-| Command | Default Keymap | Description |
-| --- | --- | --- |
-| `:IpynbPeekOpen` | `<leader>jo` | Start the Python preview server and open preview |
-| `:IpynbPeekClose` | `<leader>jc` | Stop the preview server and kernel cleanly |
-| `:IpynbPeekRunCell` | `<leader>jr` | Execute the code cell under the cursor |
-| `:IpynbPeekRunCellAndAdvance` | `<leader>jn` | Execute current cell and advance to next cell |
-| `:IpynbPeekRunAll` | `<leader>jR` | Run all code cells top-to-bottom (skips `tags=["skip-run-all"]`) |
-| `:IpynbPeekRunAffected` | `<leader>ja` | Run current cell plus all transitive downstream dependents |
-| `:IpynbPeekRunSlice` | `<leader>js` | Run the minimal upstream dependency slice for the current cell |
-| `:IpynbPeekDeps` | `<leader>jd` | Inspect upstream producers & downstream consumers (`<CR>` jumps) |
-| `:IpynbPeekAudit` | `<leader>jA` | Audit reproducibility (stale, out-of-order, unrun deps, late defs) |
-| `:IpynbPeekRestartKernel` | `<leader>jK` | Restart the Jupyter kernel |
-| `:IpynbPeekInterruptKernel` | `<leader>ji` | Interrupt the running execution |
-| `:IpynbPeekNextCodeCell` | `<leader>jj` | Jump to next code cell (accepts count) |
-| `:IpynbPeekPreviousCodeCell` | `<leader>jk` | Jump to previous code cell (accepts count) |
-| `:IpynbPeekGotoCell [n]` | `<leader>jg` | Jump to 1-based cell number |
-| `:IpynbPeekOutline` | — | Floating outline of headings & code cells with status/stale icons |
-| `:IpynbPeekVariables` | — | Floating table of kernel variables |
-| `:IpynbPeekSelectKernel` | — | Switch Jupyter kernel via `vim.ui.select` |
-| `:IpynbPeekExport {html\|report\|pdf} [path]` | — | Export standalone HTML/report directly from Python or open print dialog |
-
-### Cell Text-Objects & Motions
-
-- `ic` / `ac` — inside / around current cell
-- `]c` / `[c` — next / previous cell marker
-- `]e` / `[e` — next / previous errored cell
-- `]s` / `[s` — next / previous stale cell
-
 ### Statusline
 
+To show the kernel state in [lualine](https://github.com/nvim-lualine/lualine.nvim):
+
 ```lua
+local peek = require("ipynb-peek.statusline")
+
 require("lualine").setup({
   sections = {
-    lualine_x = {
-      { require("ipynb-peek.statusline").kernel_status, cond = require("ipynb-peek.statusline").is_active },
-    },
+    lualine_x = { { peek.kernel_status, cond = peek.is_active } },
   },
 })
 ```
 
-Displays `● python3 (busy: 2.1s)`, `○ python3 (idle)`, `○ python3 (idle, 2 stale)`, or `◌ python3 (not started)`.
+The statusline shows text such as `● python3 (busy: 2.1s)` or `○ python3 (idle, 2 stale)`.
 
-## Honest Limitations of Static AST Analysis
+## Limits of stale cell detection
 
-`python/dag.py` uses Python's stdlib `ast` module with full lexical scoping (functions, classes, closures, `global`, comprehensions, imports, and common in-place mutations including `inplace=True`). Because analysis is static and zero-overhead:
+The plugin reads code without running it, so it can miss some dependencies:
 
-- Dynamic bindings (`exec`, `eval`, `globals()[k] = v`, `from mod import *`) cannot be resolved statically.
-- External side effects (files written to disk, database mutations, RNG state, environment variables) are not tracked as symbol edges.
-- Aliased object references (`b = a; b.append(1)`) attribute the mutation to `b`, not `a`.
+- Names that code creates while it runs (`exec`, `eval`, `globals()[k] = v`, `from mod import *`).
+- Changes outside Python variables, such as files, databases, random seeds and environment variables.
+- Changes through a second name. In `b = a; b.append(1)`, the plugin marks only `b` as changed, not `a`.
 
-When you need a guaranteed clean-slate check, run `:IpynbPeekRestartKernel` + `:IpynbPeekRunAll`.
+To be sure of your results, run `:IpynbPeekRestartKernel` and then `:IpynbPeekRunAll`.
 
-## Development & Tests
+## Development
 
 ```sh
-make testlua   # Neovim headless plenary.nvim tests
-make testpy    # Python stdlib unit & HTTP/SSE/stdio tests
-make teste2e   # Real ipykernel end-to-end execution + DAG tests
+make test      # Lua and Python tests
+make testlua   # Lua tests in headless Neovim (uses plenary.nvim)
+make testpy    # Python tests
+make teste2e   # tests with a real Jupyter kernel
+make diagram   # rebuild docs/architecture.svg (needs Typst)
 ```
 
 ## License
 
-MIT - see [LICENSE](LICENSE).
+MIT. See [LICENSE](LICENSE).

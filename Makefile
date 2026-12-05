@@ -1,7 +1,7 @@
 PLENARY_DIR := .tests/plenary.nvim
 PYTHON ?= python3
 
-.PHONY: test testdeps testlua testpy teste2e
+.PHONY: test testdeps testlua testpy teste2e diagram
 
 testdeps:
 	@if [ ! -d $(PLENARY_DIR) ] && [ ! -d "$$HOME/.local/share/nvim/lazy/plenary.nvim" ]; then \
@@ -19,3 +19,6 @@ teste2e:
 	IPYNB_PEEK_RUN_E2E=1 $(PYTHON) -m unittest python/tests/test_e2e.py -v
 
 test: testlua testpy
+
+diagram:
+	typst compile docs/architecture.typ docs/architecture.svg
