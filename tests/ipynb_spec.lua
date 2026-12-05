@@ -175,4 +175,18 @@ describe("ipynb pure Lua reader/writer", function()
     assert.are.equal("aGk=\n", outputs[2].data["image/png"])
     os.remove(tmp)
   end)
+
+  it("leaves the buffer modified and its state alone after :w other.ipynb", function()
+    local tmp = vim.fn.tempname() .. ".ipynb"
+    local other = vim.fn.tempname() .. ".ipynb"
+    local bufnr = vim.api.nvim_create_buf(false, false)
+    vim.api.nvim_buf_set_name(bufnr, tmp)
+    ipynb.read_buffer(bufnr, tmp)
+    vim.api.nvim_buf_set_lines(bufnr, 0, -1, false, { "# %%", "a = 1" })
+    local state = vim.b[bufnr].ipynb_state
+    ipynb.write_buffer(bufnr, other)
+    assert.is_true(vim.bo[bufnr].modified)
+    assert.are.same(state, vim.b[bufnr].ipynb_state)
+    os.remove(other)
+  end)
 end)

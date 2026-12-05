@@ -536,6 +536,10 @@ function M.read_buffer(bufnr, path)
   cells.invalidate(bufnr)
 end
 
+local function full_path(path)
+  return uv.fs_realpath(path) or vim.fn.fnamemodify(path, ":p")
+end
+
 function M.write_buffer(bufnr, path)
   if type(path) ~= "string" or path == "" then
     vim.notify("[ipynb-peek] cannot write unnamed .ipynb buffer", vim.log.levels.ERROR)
@@ -548,6 +552,11 @@ function M.write_buffer(bufnr, path)
   local ok, err = pcall(atomic_write, path, json_text)
   if not ok then
     vim.notify("[ipynb-peek] failed to save notebook: " .. tostring(err), vim.log.levels.ERROR)
+    return
+  end
+  -- Like :w {file}, writing a copy leaves the buffer modified and its state alone.
+  local name = vim.api.nvim_buf_get_name(bufnr)
+  if name ~= "" and full_path(name) ~= full_path(path) then
     return
   end
 
