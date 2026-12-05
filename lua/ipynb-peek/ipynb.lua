@@ -484,10 +484,16 @@ function M.buffer_to_json(bufnr)
 end
 
 local function atomic_write(path, content)
+  -- The rename would replace a symlink with a regular file, so write to its target.
+  path = vim.fn.resolve(path)
+  local stat = uv.fs_stat(path)
   local tmp = path .. ".ipynb-peek.tmp." .. tostring(uv.hrtime())
   local fd, open_err = uv.fs_open(tmp, "w", tonumber("644", 8))
   if not fd then
     error("failed to open temp file: " .. tostring(open_err))
+  end
+  if stat then
+    uv.fs_fchmod(fd, bit.band(stat.mode, tonumber("7777", 8)))
   end
   local ok_w, write_err = uv.fs_write(fd, content, 0)
   uv.fs_close(fd)

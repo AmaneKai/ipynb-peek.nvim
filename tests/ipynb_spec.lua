@@ -190,3 +190,42 @@ describe("ipynb pure Lua reader/writer", function()
     os.remove(other)
   end)
 end)
+
+describe("ipynb save keeps the file it replaces", function()
+  local dir, bufnr
+
+  before_each(function()
+    dir = vim.fn.tempname()
+    vim.fn.mkdir(dir .. "/real", "p")
+  end)
+
+  after_each(function()
+    vim.api.nvim_buf_delete(bufnr, { force = true })
+    vim.fn.delete(dir, "rf")
+  end)
+
+  local function edit_and_save(path)
+    bufnr = vim.api.nvim_create_buf(false, false)
+    vim.api.nvim_buf_set_name(bufnr, path)
+    ipynb.read_buffer(bufnr, path)
+    vim.api.nvim_buf_set_lines(bufnr, 0, -1, false, { "# %%", "edited = 1" })
+    ipynb.write_buffer(bufnr, path)
+  end
+
+  it("keeps the permission bits", function()
+    local path = dir .. "/private.ipynb"
+    vim.fn.writefile({}, path)
+    vim.fn.setfperm(path, "rw-rw----")
+    edit_and_save(path)
+    assert.are.equal("rw-rw----", vim.fn.getfperm(path))
+  end)
+
+  it("writes through a symlink to its target", function()
+    local target, link = dir .. "/real/target.ipynb", dir .. "/link.ipynb"
+    vim.fn.writefile({}, target)
+    assert.is_truthy(vim.uv.fs_symlink(target, link))
+    edit_and_save(link)
+    assert.are.equal("link", vim.fn.getftype(link))
+    assert.is_truthy(table.concat(vim.fn.readfile(target), "\n"):find("edited = 1", 1, true))
+  end)
+end)
