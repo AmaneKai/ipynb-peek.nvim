@@ -411,12 +411,14 @@ function M.encode_notebook(nb)
     metadata = as_json_object(nb.metadata),
     cells = {},
   }
+  -- Cell ids came with nbformat 4.5; the 4.0-4.4 schemas reject them.
+  local with_ids = normalized.nbformat > 4 or normalized.nbformat_minor >= 5
   for i, cell in ipairs(type(nb.cells) == "table" and nb.cells or {}) do
     if type(cell) == "table" then
-      local cid = cell.id
-      if not is_valid_cell_id(cid) or used_ids[cid] then
+      local cid = with_ids and cell.id or nil
+      if with_ids and (not is_valid_cell_id(cid) or used_ids[cid]) then
         cid = generate_cell_id(used_ids)
-      else
+      elseif cid then
         used_ids[cid] = true
       end
       local c = {
