@@ -239,6 +239,16 @@ class TestHTTPAndSecurity(unittest.TestCase):
         self.assertFalse(self.session.cmd_sync({"cells": "not-a-list"})["ok"])
         self.assertFalse(self.session.cmd_execute({"index": -1, "code": "1"})["ok"])
 
+    def test_duration_leaves_out_the_time_queued_behind_another_cell(self):
+        self.session.cmd_render({"cells": [{"cell_type": "code", "source": "a"}]})
+        queued_at = time.monotonic() - 5.0
+        self.session._running_msgs["p"] = {"index": 0, "code_hash": "h", "start_time": queued_at}
+        for state in ("busy", "idle"):
+            self.session._handle_iopub_msg(
+                {"parent_header": {"msg_id": "p"}, "msg_type": "status", "content": {"execution_state": state}}
+            )
+        self.assertLess(self.session.cells[0]["duration_ms"], 1000)
+
 
 class TestStdioProtocol(unittest.TestCase):
     def _spawn(self):

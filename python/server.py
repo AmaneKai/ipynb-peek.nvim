@@ -662,6 +662,8 @@ class NotebookSession:
         cell = self.cells[idx]
         state = content.get("execution_state")
         if state == "busy":
+            # Time the cell from when the kernel starts it, not from when it was queued.
+            run_info["start_time"] = time.monotonic()
             cell["status"] = "busy"
             cell["has_error"] = False
             cell["outputs"] = []
