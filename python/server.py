@@ -556,7 +556,7 @@ class NotebookSession:
             self._display_outputs.clear()
             waiters = list(self._inspect_waiters.values())
             self._inspect_waiters.clear()
-            kc = self._kc
+            kc, km = self._kc, self._km
             self._kc = self._km = None
             errored_indices: list[int] = []
             for info in running:
@@ -581,6 +581,12 @@ class NotebookSession:
         if kc is not None:
             try:
                 kc.stop_channels()
+            except Exception:
+                pass
+        # Kills what the kernel left in its process group and removes its connection file.
+        if km is not None:
+            try:
+                km.shutdown_kernel(now=True)
             except Exception:
                 pass
 

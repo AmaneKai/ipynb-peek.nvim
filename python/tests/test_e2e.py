@@ -20,6 +20,15 @@ def _has_ipykernel() -> bool:
         return False
 
 
+def _alive(pid: int) -> bool:
+    try:
+        with open(f"/proc/{pid}/stat") as fh:
+            state = fh.read().rsplit(")", 1)[1].split()[0]
+    except FileNotFoundError:
+        return False
+    return state not in ("Z", "X")
+
+
 @unittest.skipUnless(
     os.environ.get("IPYNB_PEEK_RUN_E2E") == "1",
     "Set IPYNB_PEEK_RUN_E2E=1 (or run `make teste2e`) to run real ipykernel E2E tests",
@@ -203,6 +212,38 @@ class TestRealKernelE2E(unittest.TestCase):
         ]
         self.assertEqual(len(updates), 1)
         self.assertEqual(updates[0]["outputs"][0]["data"]["text/plain"], "3")
+
+    def test_kernel_death_stops_its_children_and_removes_its_connection_file(self):
+        kernel_name = os.environ.get("IPYNB_PEEK_E2E_KERNEL", "python3")
+        empty = {"cell_type": "code", "source": "", "execution_count": None, "outputs": []}
+        nb = {
+            "nbformat": 4,
+            "nbformat_minor": 5,
+            "metadata": {"kernelspec": {"name": kernel_name}},
+            "cells": [dict(empty), dict(empty)],
+        }
+        self.assertTrue(self._send("render", notebook=json.dumps(nb))["ok"])
+        spawn = (
+            "import subprocess\n"
+            "from ipykernel.connect import get_connection_file\n"
+            "child = subprocess.Popen(['sleep', '291'])\n"
+            "print(child.pid, get_connection_file())"
+        )
+        self.assertTrue(self._send("execute", index=0, code=spawn)["ok"])
+        _st, outputs = self._wait_cell_idle(0)
+        assert outputs is not None
+        pid_text, conn_file = outputs["outputs"][0]["text"].split()
+        child_pid = int(pid_text)
+        self.assertTrue(os.path.exists(conn_file))
+
+        self.assertTrue(self._send("execute", index=1, code="import os\nos._exit(1)")["ok"])
+        st, _ = self._wait_cell_idle(1)
+        self.assertTrue(st["has_error"])
+        deadline = time.monotonic() + 5
+        while (_alive(child_pid) or os.path.exists(conn_file)) and time.monotonic() < deadline:
+            time.sleep(0.05)
+        self.assertFalse(_alive(child_pid), "the dead kernel's child is still running")
+        self.assertFalse(os.path.exists(conn_file), "the dead kernel's connection file is left")
 
 
 if __name__ == "__main__":
