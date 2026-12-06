@@ -713,8 +713,12 @@ def render_document(
     export: bool = False,
     token: str = "",
     active_index: int | None = None,
+    nonce: str = "",
 ) -> str:
-    """Render full standalone HTML document from page.html template."""
+    """Render full standalone HTML document from page.html template.
+
+    A nonce marks the live inline script for the page's Content-Security-Policy.
+    """
     with open(_TEMPLATE_PATH, "r", encoding="utf-8") as fh:
         template = fh.read()
 
@@ -743,6 +747,8 @@ def render_document(
         doc = doc.replace("<!--LIVE_SCRIPT-->", "").replace("<!--/LIVE_SCRIPT-->", "")
         doc = doc.replace("{{TOKEN_URL}}", qtok)
         doc = doc.replace("{{TOKEN_JSON}}", json.dumps(token))
+        if nonce:
+            doc = doc.replace("<script>", f'<script nonce="{html.escape(nonce)}">', 1)
 
     doc = doc.replace("{{TITLE}}", html.escape(title))
     doc = doc.replace("{{PYGMENTS_CSS}}", pygments_css())

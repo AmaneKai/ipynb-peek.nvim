@@ -5,6 +5,7 @@ from __future__ import annotations
 import http.client
 import json
 import os
+import re
 import signal
 import subprocess
 import sys
@@ -51,9 +52,11 @@ class TestHTTPAndSecurity(unittest.TestCase):
         self.assertEqual(st, 403)
         st, _, _ = self._req("GET", "/?token=wrong")
         self.assertEqual(st, 403)
-        st, body, _ = self._req("GET", f"/?token={self.token}")
+        st, body, headers = self._req("GET", f"/?token={self.token}")
         self.assertEqual(st, 200)
         self.assertIn(b"EventSource", body)
+        nonce = re.search(rb'<script nonce="([^"]+)">', body).group(1).decode()
+        self.assertIn(f"script-src 'nonce-{nonce}'", headers.get("Content-Security-Policy"))
 
     def test_post_action_checks_origin_and_emits_jump(self):
         payload = json.dumps(
@@ -85,24 +88,27 @@ class TestHTTPAndSecurity(unittest.TestCase):
         )
 
     def test_asset_blocks_path_traversal_and_serves_inside_dir(self):
-        img_path = os.path.join(self.tmpdir.name, "pic.txt")
-        with open(img_path, "wb") as fh:
-            fh.write(b"hello-asset")
+        for name in ("pic.png", "notes.txt"):
+            with open(os.path.join(self.tmpdir.name, name), "wb") as fh:
+                fh.write(b"hello-asset")
 
-        st, data, _ = self._req("GET", f"/asset?path=pic.txt&token={self.token}")
+        st, data, headers = self._req("GET", f"/asset?path=pic.png&token={self.token}")
         self.assertEqual(st, 200)
         self.assertEqual(data, b"hello-asset")
+        self.assertEqual(headers.get("Content-Security-Policy"), "sandbox")
+        st, _, _ = self._req("GET", f"/asset?path=notes.txt&token={self.token}")
+        self.assertEqual(st, 403)
 
         st, _, _ = self._req("GET", f"/asset?path=../../etc/passwd&token={self.token}")
         self.assertEqual(st, 403)
 
-        outside = tempfile.NamedTemporaryFile(delete=False)
+        outside = tempfile.NamedTemporaryFile(delete=False, suffix=".png")
         outside.write(b"secret")
         outside.close()
         try:
-            link_path = os.path.join(self.tmpdir.name, "escape.txt")
+            link_path = os.path.join(self.tmpdir.name, "escape.png")
             os.symlink(outside.name, link_path)
-            st, _, _ = self._req("GET", f"/asset?path=escape.txt&token={self.token}")
+            st, _, _ = self._req("GET", f"/asset?path=escape.png&token={self.token}")
             self.assertEqual(st, 403)
         finally:
             os.unlink(outside.name)
