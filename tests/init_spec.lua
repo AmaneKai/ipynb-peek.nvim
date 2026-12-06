@@ -126,6 +126,43 @@ describe("M.jump_to_cell", function()
   end)
 end)
 
+describe("M.run_cell_and_advance", function()
+  local mixed = {
+    "# %% [markdown]",
+    "# Title",
+    "# %%",
+    "x = 1",
+    "# %% [raw]",
+    "raw text",
+    "# %% [markdown]",
+    "# End",
+  }
+
+  after_each(function()
+    vim.cmd("silent! only")
+  end)
+
+  it("steps over markdown and raw cells without a session", function()
+    make_buffer(mixed, vim.fn.tempname() .. ".ipynb")
+    vim.api.nvim_win_set_cursor(0, { 2, 0 })
+    M.run_cell_and_advance()
+    assert.are.equal(4, vim.api.nvim_win_get_cursor(0)[1])
+    vim.api.nvim_win_set_cursor(0, { 6, 0 })
+    M.run_cell_and_advance()
+    assert.are.equal(8, vim.api.nvim_win_get_cursor(0)[1])
+  end)
+
+  it("moves the current window when the notebook shows in a split", function()
+    make_buffer(mixed, vim.fn.tempname() .. ".ipynb")
+    local other = vim.api.nvim_get_current_win()
+    vim.cmd("belowright split")
+    vim.api.nvim_win_set_cursor(0, { 2, 0 })
+    M.run_cell_and_advance()
+    assert.are.equal(4, vim.api.nvim_win_get_cursor(0)[1])
+    assert.are.equal(1, vim.api.nvim_win_get_cursor(other)[1])
+  end)
+end)
+
 describe("M.open / M.close regressions", function()
   before_each(function()
     M.close()

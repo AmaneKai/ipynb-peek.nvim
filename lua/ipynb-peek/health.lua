@@ -15,6 +15,12 @@ local function check_python(cfg)
     })
     return nil
   end
+  if vim.fn.executable(py) ~= 1 then
+    health.error("configured Python executable not found: " .. py, {
+      "Set `python` in setup() to an existing python3, or leave it unset to use PATH",
+    })
+    return nil
+  end
   local ver = vim.trim(vim.fn.system({ py, "--version" }))
   if vim.v.shell_error ~= 0 then
     health.error("configured Python executable failed: " .. py)

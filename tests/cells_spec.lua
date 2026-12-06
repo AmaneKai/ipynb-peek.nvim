@@ -72,6 +72,23 @@ describe("cells.parse", function()
     assert.are.same({ "a'b", "second", "third" }, parsed[1].tags)
   end)
 
+  it("reads back the tags a saved notebook's marker carries", function()
+    local tag_sets = {
+      { "a]b", "c" },
+      { "line\nbreak", 'say "hi"' },
+      { "editable=false", "deletable=false" },
+    }
+    for _, tags in ipairs(tag_sets) do
+      local lines = require("ipynb-peek.ipynb").to_lines({
+        cells = { { cell_type = "code", metadata = { tags = tags }, source = "1" } },
+      })
+      local parsed = cells.parse_lines(lines)
+      assert.are.same(tags, parsed[1].tags, lines[1])
+      assert.is_true(parsed[1].editable)
+      assert.is_true(parsed[1].deletable)
+    end
+  end)
+
   it("enforces word boundaries for editable=false and deletable=false", function()
     local bufnr = make_buffer({
       "# %% uneditable=false undeletable=false",

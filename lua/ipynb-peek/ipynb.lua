@@ -161,7 +161,10 @@ function M.decode_notebook(raw_json)
   end
   local ok, nb = pcall(vim.json.decode, raw_json)
   if not ok or type(nb) ~= "table" then
-    error("invalid .ipynb JSON: " .. tostring(nb))
+    error("invalid .ipynb JSON: " .. tostring(nb), 0)
+  end
+  if type(nb.cells) ~= "table" then
+    error("no cells list (only nbformat 4 is supported)", 0)
   end
   nb.nbformat = type(nb.nbformat) == "number" and nb.nbformat or 4
   nb.nbformat_minor = type(nb.nbformat_minor) == "number" and nb.nbformat_minor or 5
@@ -232,6 +235,8 @@ function M.to_lines(nb)
         metadata = clone_dict(cell.metadata),
         outputs = cell_type == "code" and normalize_outputs(cell.outputs) or nil,
         execution_count = cell_type == "code" and ec or nil,
+        attachments = cell_type ~= "code" and type(cell.attachments) == "table"
+          and clone_dict(cell.attachments) or nil,
         source = source,
       })
     end
@@ -292,16 +297,20 @@ local function build_nb_cell(cell, source, prev, used_ids)
   if prev and type(prev.metadata) == "table" and not is_empty_table(prev.metadata) then
     meta = vim.deepcopy(prev.metadata)
   end
-  meta.tags = #cell.tags > 0 and vim.deepcopy(cell.tags) or nil
-  if cell.editable == false then
-    meta.editable = false
-  else
-    meta.editable = nil
+  -- Change only what the marker changed; it never shows editable=true or tags=[].
+  local shown_tags = {}
+  for _, tag in ipairs(type(meta.tags) == "table" and meta.tags or {}) do
+    shown_tags[#shown_tags + 1] = tostring(tag)
   end
-  if cell.deletable == false then
-    meta.deletable = false
-  else
-    meta.deletable = nil
+  if not vim.deep_equal(shown_tags, cell.tags) then
+    meta.tags = #cell.tags > 0 and vim.deepcopy(cell.tags) or nil
+  end
+  for _, key in ipairs({ "editable", "deletable" }) do
+    if cell[key] == false then
+      meta[key] = false
+    elseif meta[key] == false then
+      meta[key] = nil
+    end
   end
 
   local cell_id = prev and prev.id or nil
@@ -321,6 +330,8 @@ local function build_nb_cell(cell, source, prev, used_ids)
     local ec = prev and prev.execution_count or vim.NIL
     entry.execution_count = ec == nil and vim.NIL or ec
     entry.outputs = prev and normalize_outputs(prev.outputs) or {}
+  elseif prev and type(prev.attachments) == "table" then
+    entry.attachments = as_json_object(vim.deepcopy(prev.attachments))
   end
   return entry
 end
@@ -411,12 +422,14 @@ function M.encode_notebook(nb)
     metadata = as_json_object(nb.metadata),
     cells = {},
   }
+  -- Cell ids came with nbformat 4.5; the 4.0-4.4 schemas reject them.
+  local with_ids = normalized.nbformat > 4 or normalized.nbformat_minor >= 5
   for i, cell in ipairs(type(nb.cells) == "table" and nb.cells or {}) do
     if type(cell) == "table" then
-      local cid = cell.id
-      if not is_valid_cell_id(cid) or used_ids[cid] then
+      local cid = with_ids and cell.id or nil
+      if with_ids and (not is_valid_cell_id(cid) or used_ids[cid]) then
         cid = generate_cell_id(used_ids)
-      else
+      elseif cid then
         used_ids[cid] = true
       end
       local c = {
@@ -428,6 +441,8 @@ function M.encode_notebook(nb)
       if c.cell_type == "code" then
         c.execution_count = cell.execution_count ~= nil and cell.execution_count or vim.NIL
         c.outputs = normalize_outputs(cell.outputs)
+      elseif type(cell.attachments) == "table" then
+        c.attachments = as_json_object(cell.attachments)
       end
       normalized.cells[#normalized.cells + 1] = c
     end
@@ -484,10 +499,16 @@ function M.buffer_to_json(bufnr)
 end
 
 local function atomic_write(path, content)
+  -- The rename would replace a symlink with a regular file, so write to its target.
+  path = vim.fn.resolve(path)
+  local stat = uv.fs_stat(path)
   local tmp = path .. ".ipynb-peek.tmp." .. tostring(uv.hrtime())
   local fd, open_err = uv.fs_open(tmp, "w", tonumber("644", 8))
   if not fd then
     error("failed to open temp file: " .. tostring(open_err))
+  end
+  if stat then
+    uv.fs_fchmod(fd, bit.band(stat.mode, tonumber("7777", 8)))
   end
   local ok_w, write_err = uv.fs_write(fd, content, 0)
   uv.fs_close(fd)
@@ -502,26 +523,7 @@ local function atomic_write(path, content)
   end
 end
 
-function M.read_buffer(bufnr, path)
-  local raw = ""
-  if type(path) == "string" and path ~= "" and vim.fn.filereadable(path) == 1 then
-    local ok, file_lines = pcall(vim.fn.readfile, path)
-    if ok and file_lines then
-      raw = table.concat(file_lines, "\n")
-    end
-  end
-
-  local ok, nb = pcall(M.decode_notebook, raw)
-  if not ok then
-    vim.notify("[ipynb-peek] " .. tostring(nb), vim.log.levels.ERROR)
-    return
-  end
-
-  local lines, state = M.to_lines(nb)
-  if #lines == 0 then
-    lines = { "# %%", "" }
-  end
-
+local function load_lines(bufnr, lines)
   local prev_modifiable = vim.bo[bufnr].modifiable
   local prev_undolevels = vim.bo[bufnr].undolevels
   vim.bo[bufnr].modifiable = true
@@ -529,11 +531,72 @@ function M.read_buffer(bufnr, path)
   vim.api.nvim_buf_set_lines(bufnr, 0, -1, false, lines)
   vim.bo[bufnr].undolevels = prev_undolevels
   vim.bo[bufnr].modifiable = prev_modifiable
+end
+
+--- Shows the file as plain text; write_buffer refuses to save while
+--- b:ipynb_read_error is set, so the original bytes stay on disk.
+local function show_unreadable(bufnr, path, file_lines, err)
+  vim.b[bufnr].ipynb_read_error = tostring(err)
+  vim.b[bufnr].ipynb_state = nil
+  local lines = {}
+  for i, line in ipairs(file_lines or {}) do
+    -- readfile() hands NUL bytes back as newlines, which the API rejects.
+    lines[i] = (line:gsub("\n", "\0"))
+  end
+  load_lines(bufnr, lines)
+  vim.bo[bufnr].filetype = "json"
+  vim.bo[bufnr].modified = false
+  vim.notify(
+    string.format(
+      "[ipynb-peek] %s could not be read as a notebook (%s); showing its text, saving is off",
+      vim.fn.fnamemodify(path, ":~:."),
+      tostring(err)
+    ),
+    vim.log.levels.ERROR
+  )
+end
+
+function M.read_buffer(bufnr, path)
+  local raw = ""
+  local file_lines
+  -- filereadable() is 0 for a file without read permission; it must not open as a new notebook
+  if type(path) == "string" and path ~= "" and uv.fs_stat(path) then
+    local ok, read = pcall(vim.fn.readfile, path)
+    if not ok then
+      show_unreadable(bufnr, path, nil, read)
+      return
+    end
+    file_lines = read
+    raw = table.concat(read, "\n")
+  end
+
+  local ok, nb = pcall(M.decode_notebook, raw)
+  if not ok then
+    show_unreadable(bufnr, path, file_lines, nb)
+    return
+  end
+  vim.b[bufnr].ipynb_read_error = nil
+
+  local lines, state = M.to_lines(nb)
+  if #lines == 0 then
+    lines = { "# %%", "" }
+  end
+
+  load_lines(bufnr, lines)
 
   vim.b[bufnr].ipynb_state = state
   vim.bo[bufnr].filetype = "python"
   vim.bo[bufnr].modified = false
+  -- BufReadCmd skips Vim's check, so the first edit gives no W10 warning otherwise.
+  -- A new notebook that is not on disk yet stays writable.
+  if file_lines and vim.fn.filewritable(path) == 0 then
+    vim.bo[bufnr].readonly = true
+  end
   cells.invalidate(bufnr)
+end
+
+local function full_path(path)
+  return uv.fs_realpath(path) or vim.fn.fnamemodify(path, ":p")
 end
 
 function M.write_buffer(bufnr, path)
@@ -541,13 +604,38 @@ function M.write_buffer(bufnr, path)
     vim.notify("[ipynb-peek] cannot write unnamed .ipynb buffer", vim.log.levels.ERROR)
     return
   end
+  if vim.b[bufnr].ipynb_read_error then
+    vim.notify(
+      "[ipynb-peek] not saving: this buffer holds the raw text of a file that could not be read as a notebook",
+      vim.log.levels.ERROR
+    )
+    return
+  end
   local lines = vim.api.nvim_buf_get_lines(bufnr, 0, -1, false)
-  local nb = M.from_lines(lines, vim.b[bufnr].ipynb_state)
+  local state = vim.b[bufnr].ipynb_state
+  local nb = M.from_lines(lines, state)
+  -- read_buffer shows a notebook without cells as one blank code cell; left blank, it saves as none.
+  local cell = nb.cells[1]
+  if
+    #nb.cells == 1
+    and type(state) == "table"
+    and is_empty_table(state.cells)
+    and cell.cell_type == "code"
+    and is_empty_table(cell.metadata)
+    and vim.trim(table.concat(cell.source)) == ""
+  then
+    nb.cells = {}
+  end
   local json_text = M.encode_notebook(nb)
 
   local ok, err = pcall(atomic_write, path, json_text)
   if not ok then
     vim.notify("[ipynb-peek] failed to save notebook: " .. tostring(err), vim.log.levels.ERROR)
+    return
+  end
+  -- Like :w {file}, writing a copy leaves the buffer modified and its state alone.
+  local name = vim.api.nvim_buf_get_name(bufnr)
+  if name ~= "" and full_path(name) ~= full_path(path) then
     return
   end
 
@@ -578,6 +666,22 @@ function M.setup_autocmds()
     pattern = "*.ipynb",
     callback = function(args)
       M.write_buffer(args.buf, args.match)
+    end,
+  })
+  -- A notebook is JSON written from the whole buffer, so lines cannot be
+  -- appended to one or saved as one on their own.
+  vim.api.nvim_create_autocmd({ "FileAppendCmd", "FileWriteCmd" }, {
+    group = format_aug,
+    pattern = "*.ipynb",
+    callback = function(args)
+      vim.notify(
+        string.format(
+          "[ipynb-peek] not written: %s takes the whole notebook, not %s",
+          vim.fn.fnamemodify(args.match, ":~:."),
+          args.event == "FileAppendCmd" and "appended lines" or "a range of lines"
+        ),
+        vim.log.levels.ERROR
+      )
     end,
   })
 end

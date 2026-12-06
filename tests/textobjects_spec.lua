@@ -84,6 +84,15 @@ describe("textobjects boundary, error, and stale motions", function()
     assert.are.equal(4, textobjects.stale_target(parsed, 7, "prev", is_stale))
     assert.is_nil(textobjects.stale_target(parsed, 4, "prev", is_stale))
   end)
+
+  it("finds no previous errored or stale cell from above the first marker", function()
+    local preamble = cells.parse(make_buffer({ "import os", "", "# %%", "a", "# %%", "b" }))
+    local every = function()
+      return true
+    end
+    assert.is_nil(textobjects.error_target(preamble, 1, "prev", every))
+    assert.is_nil(textobjects.stale_target(preamble, 2, "prev", every))
+  end)
 end)
 
 describe("runtime", function()

@@ -175,4 +175,178 @@ describe("ipynb pure Lua reader/writer", function()
     assert.are.equal("aGk=\n", outputs[2].data["image/png"])
     os.remove(tmp)
   end)
+
+  it("leaves the buffer modified and its state alone after :w other.ipynb", function()
+    local tmp = vim.fn.tempname() .. ".ipynb"
+    local other = vim.fn.tempname() .. ".ipynb"
+    local bufnr = vim.api.nvim_create_buf(false, false)
+    vim.api.nvim_buf_set_name(bufnr, tmp)
+    ipynb.read_buffer(bufnr, tmp)
+    vim.api.nvim_buf_set_lines(bufnr, 0, -1, false, { "# %%", "a = 1" })
+    local state = vim.b[bufnr].ipynb_state
+    ipynb.write_buffer(bufnr, other)
+    assert.is_true(vim.bo[bufnr].modified)
+    assert.are.same(state, vim.b[bufnr].ipynb_state)
+    os.remove(other)
+  end)
+
+  it("refuses to append to a notebook or write a range of lines as one", function()
+    ipynb.setup_autocmds()
+    local own, part = vim.fn.tempname() .. ".ipynb", vim.fn.tempname() .. ".ipynb"
+    local original = ipynb.encode_notebook({ cells = {} })
+    vim.fn.writefile(vim.split(original, "\n", { plain = true }), own, "b")
+    vim.cmd("edit " .. vim.fn.fnameescape(own))
+    pcall(vim.cmd, "write >> " .. vim.fn.fnameescape(own))
+    pcall(vim.cmd, "1write " .. vim.fn.fnameescape(part))
+    assert.are.equal(original, table.concat(vim.fn.readfile(own, "b"), "\n"))
+    assert.are.equal(0, vim.fn.filereadable(part))
+    vim.cmd("bwipeout!")
+    os.remove(own)
+  end)
+end)
+
+describe("ipynb save keeps the file it replaces", function()
+  local dir, bufnr
+
+  before_each(function()
+    dir = vim.fn.tempname()
+    vim.fn.mkdir(dir .. "/real", "p")
+  end)
+
+  after_each(function()
+    vim.api.nvim_buf_delete(bufnr, { force = true })
+    vim.fn.delete(dir, "rf")
+  end)
+
+  local function edit_and_save(path)
+    bufnr = vim.api.nvim_create_buf(false, false)
+    vim.api.nvim_buf_set_name(bufnr, path)
+    ipynb.read_buffer(bufnr, path)
+    vim.api.nvim_buf_set_lines(bufnr, 0, -1, false, { "# %%", "edited = 1" })
+    ipynb.write_buffer(bufnr, path)
+  end
+
+  it("keeps the permission bits", function()
+    local path = dir .. "/private.ipynb"
+    vim.fn.writefile({}, path)
+    vim.fn.setfperm(path, "rw-rw----")
+    edit_and_save(path)
+    assert.are.equal("rw-rw----", vim.fn.getfperm(path))
+  end)
+
+  it("writes through a symlink to its target", function()
+    local target, link = dir .. "/real/target.ipynb", dir .. "/link.ipynb"
+    vim.fn.writefile({}, target)
+    assert.is_truthy(vim.uv.fs_symlink(target, link))
+    edit_and_save(link)
+    assert.are.equal("link", vim.fn.getftype(link))
+    assert.is_truthy(table.concat(vim.fn.readfile(target), "\n"):find("edited = 1", 1, true))
+  end)
+end)
+
+describe("ipynb notebooks older than nbformat 4.5", function()
+  it("saves them without cell ids and keeps their minor version", function()
+    local nb = ipynb.from_lines({ "# %%", "a = 1" }, { nbformat = 4, nbformat_minor = 4 })
+    local saved = vim.json.decode(ipynb.encode_notebook(nb))
+    assert.are.equal(4, saved.nbformat_minor)
+    assert.is_nil(saved.cells[1].id)
+  end)
+end)
+
+describe("ipynb empty notebooks", function()
+  it("saves an untouched empty notebook with no cells", function()
+    local path = vim.fn.tempname() .. ".ipynb"
+    local original = ipynb.encode_notebook({ cells = {} })
+    vim.fn.writefile(vim.split(original, "\n", { plain = true }), path, "b")
+    local bufnr = vim.api.nvim_create_buf(false, false)
+    vim.api.nvim_set_current_buf(bufnr)
+    ipynb.read_buffer(bufnr, path)
+    ipynb.write_buffer(bufnr, path)
+    assert.are.equal(original, table.concat(vim.fn.readfile(path, "b"), "\n"))
+    vim.api.nvim_buf_delete(bufnr, { force = true })
+    os.remove(path)
+  end)
+end)
+
+describe("ipynb cell attachments", function()
+  it("keeps them on an unchanged save", function()
+    local png = { ["image/png"] = "iVBORw0KGgo=" }
+    local path = vim.fn.tempname() .. ".ipynb"
+    local original = vim.json.encode({
+      nbformat = 4,
+      nbformat_minor = 5,
+      metadata = vim.empty_dict(),
+      cells = {
+        {
+          id = "m0",
+          cell_type = "markdown",
+          metadata = vim.empty_dict(),
+          attachments = { ["image.png"] = png },
+          source = { "![img](attachment:image.png)" },
+        },
+      },
+    })
+    vim.fn.writefile(vim.split(original, "\n", { plain = true }), path, "b")
+    local bufnr = vim.api.nvim_create_buf(false, false)
+    vim.api.nvim_set_current_buf(bufnr)
+    ipynb.read_buffer(bufnr, path)
+    ipynb.write_buffer(bufnr, path)
+    local saved = vim.json.decode(table.concat(vim.fn.readfile(path, "b"), "\n"))
+    assert.are.same({ ["image.png"] = png }, saved.cells[1].attachments)
+    vim.api.nvim_buf_delete(bufnr, { force = true })
+    os.remove(path)
+  end)
+end)
+
+describe("ipynb cell metadata the marker shows", function()
+  it("keeps editable, deletable and an empty tag list the marker leaves alone", function()
+    local path = vim.fn.tempname() .. ".ipynb"
+    local metadata = { editable = true, deletable = true, tags = {} }
+    local original = ipynb.encode_notebook({
+      cells = { { id = "c0", cell_type = "code", metadata = metadata, source = { "x = 1" } } },
+    })
+    vim.fn.writefile(vim.split(original, "\n", { plain = true }), path, "b")
+    local bufnr = vim.api.nvim_create_buf(false, false)
+    vim.api.nvim_set_current_buf(bufnr)
+    ipynb.read_buffer(bufnr, path)
+    ipynb.write_buffer(bufnr, path)
+    assert.are.equal(original, table.concat(vim.fn.readfile(path, "b"), "\n"))
+    vim.api.nvim_buf_delete(bufnr, { force = true })
+    os.remove(path)
+  end)
+end)
+
+describe("ipynb files that cannot be written", function()
+  it("opens them 'readonly', like Vim opens other files", function()
+    local path = vim.fn.tempname() .. ".ipynb"
+    vim.fn.writefile({ '{"cells": []}' }, path)
+    vim.fn.setfperm(path, "r--r--r--")
+    local bufnr = vim.api.nvim_create_buf(false, false)
+    ipynb.read_buffer(bufnr, path)
+    assert.is_true(vim.bo[bufnr].readonly)
+    vim.api.nvim_buf_delete(bufnr, { force = true })
+    os.remove(path)
+  end)
+end)
+
+describe("ipynb files that cannot be read as notebooks", function()
+  for name, text in pairs({
+    ["truncated JSON"] = '{\n "cells": [\n',
+    ["an nbformat 3 file"] = '{"nbformat": 3, "worksheets": []}\n',
+  }) do
+    it("shows the text of " .. name .. " and refuses to save over it", function()
+      local path = vim.fn.tempname() .. ".ipynb"
+      vim.fn.writefile(vim.split(text, "\n", { plain = true }), path, "b")
+      local bufnr = vim.api.nvim_create_buf(false, false)
+      vim.api.nvim_buf_set_name(bufnr, path)
+      vim.api.nvim_set_current_buf(bufnr)
+      ipynb.read_buffer(bufnr, path)
+      assert.are.same(vim.fn.readfile(path), vim.api.nvim_buf_get_lines(bufnr, 0, -1, false))
+      vim.api.nvim_buf_set_lines(bufnr, -1, -1, false, { "x = 1" })
+      ipynb.write_buffer(bufnr, path)
+      assert.are.equal(text, table.concat(vim.fn.readfile(path, "b"), "\n"))
+      vim.api.nvim_buf_delete(bufnr, { force = true })
+      os.remove(path)
+    end)
+  end
 end)
