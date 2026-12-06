@@ -34,6 +34,8 @@ M.config = {
   browser = "default",
   --- Executable for browser = "app" (nil picks the first installed one).
   app_browser = nil,
+  --- With browser = false, also copy the URL to the local clipboard over OSC 52.
+  copy_url = false,
   --- Render raw HTML in markdown cells (sanitized) and serve images from anywhere
   --- in the project (the nearest folder holding .git) instead of only the
   --- notebook's folder.

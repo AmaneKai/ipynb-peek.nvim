@@ -45,6 +45,32 @@ describe("browser.open", function()
     assert.is_truthy(notified[1]:find("http://127.0.0.1:1234/?token=tok", 1, true))
   end)
 
+  it("copies the URL over OSC 52 only when copy_url is set", function()
+    local copied = {}
+    local orig_notify = vim.notify
+    local orig_osc52 = package.loaded["vim.ui.clipboard.osc52"]
+    package.loaded["vim.ui.clipboard.osc52"] = {
+      copy = function(reg)
+        return function(lines)
+          table.insert(copied, { reg, lines[1] })
+        end
+      end,
+    }
+    local notified
+    vim.notify = function(msg)
+      notified = msg
+    end
+
+    browser.open("http://127.0.0.1:1/?token=a", false)
+    browser.open("http://127.0.0.1:1/?token=b", false, { copy_url = true })
+
+    vim.notify = orig_notify
+    package.loaded["vim.ui.clipboard.osc52"] = orig_osc52
+
+    assert.are.same({ { "+", "http://127.0.0.1:1/?token=b" } }, copied)
+    assert.is_truthy(notified:find("(copied)", 1, true))
+  end)
+
   it("uses vim.ui.open when browser = 'default'", function()
     local opened_url = nil
     local orig_open = vim.ui.open

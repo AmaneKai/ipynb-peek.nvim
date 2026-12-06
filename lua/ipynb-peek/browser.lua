@@ -168,11 +168,19 @@ end
 ---   - `table` (e.g. `{ "surf" }`): spawn detached process with `url` substituted
 ---     for "{url}" or appended
 ---   - `"default"` or `nil`: `vim.ui.open(url)`
---- `opts.app_browser` overrides the executable for `"app"`.
+--- `opts.app_browser` overrides the executable for `"app"`; `opts.copy_url` also
+--- copies the URL over OSC 52 when `preference` is false.
 function M.open(url, preference, opts)
   opts = opts or {}
   if preference == false then
-    vim.notify("[ipynb-peek] preview available at " .. url, vim.log.levels.INFO)
+    local copied = opts.copy_url
+      and pcall(function()
+        require("vim.ui.clipboard.osc52").copy("+")({ url }, "v")
+      end)
+    vim.notify(
+      "[ipynb-peek] preview available at " .. url .. (copied and " (copied)" or ""),
+      vim.log.levels.INFO
+    )
     return
   end
   if preference == "app" then
