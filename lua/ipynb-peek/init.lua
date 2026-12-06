@@ -30,6 +30,10 @@ M.config = {
   inline_status = true,
   --- "default" (vim.ui.open), command table like { "surf" }, or false (headless/SSH).
   browser = "default",
+  --- Render raw HTML in markdown cells (sanitized) and serve images from anywhere
+  --- in the project (the nearest folder holding .git) instead of only the
+  --- notebook's folder.
+  preview_html = false,
   keymaps = {
     open = "<leader>jo",
     close = "<leader>jc",
@@ -899,6 +903,7 @@ function M.open()
   local started = server.start({
     server_script = M.config.server_script,
     python = M.config.python,
+    preview_html = M.config.preview_html,
     on_ready = on_ready,
     on_event = function(event)
       if not stale() then

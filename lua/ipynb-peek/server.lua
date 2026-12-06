@@ -25,6 +25,15 @@ function M.find_python(configured)
   return nil
 end
 
+--- Pure helper: the server command line for `opts` (see M.start).
+function M.command(python, opts)
+  local cmd = { python, "-u", opts.server_script }
+  if opts.preview_html then
+    cmd[#cmd + 1] = "--preview-html"
+  end
+  return cmd
+end
+
 local function handle_line(line, opts)
   if line == "" then
     return
@@ -62,6 +71,7 @@ end
 --- Starts the Python preview/kernel server (`python/server.py`).
 --- opts.server_script: absolute path to `python/server.py`
 --- opts.python: optional Python executable path/name
+--- opts.preview_html: render raw HTML in markdown cells
 --- opts.on_ready(), opts.on_event(event), opts.on_exit()
 function M.start(opts)
   opts = opts or {}
@@ -84,7 +94,7 @@ function M.start(opts)
 
   local stdout_partial = ""
   local started_job_id
-  started_job_id = vim.fn.jobstart({ python, "-u", opts.server_script }, {
+  started_job_id = vim.fn.jobstart(M.command(python, opts), {
     stdout_buffered = false,
     on_stdout = function(_, data)
       if job_id ~= started_job_id then

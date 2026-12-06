@@ -171,6 +171,61 @@ _URL_ATTRS: frozenset[str] = frozenset({"href", "src"})
 _SAFE_DATA_IMAGE_RE = re.compile(
     r"^data:image/(png|jpeg|jpg|gif|webp|bmp|svg\+xml)\s*;", re.IGNORECASE
 )
+# Raw HTML in markdown cells also keeps inline styles; external links always
+# open in a new tab, so author targets are dropped.
+_MARKDOWN_ATTRS: frozenset[str] = (_ALLOWED_ATTRS - {"rel", "target"}) | {"style"}
+# Ids and classes from markdown are namespaced so they never match the page's
+# own elements, selectors or script lookups.
+_USER_PREFIX = "user-content-"
+# Inline styles keep layout and color only: no positioning, no url(), no expressions.
+_SAFE_CSS_PROPS: frozenset[str] = frozenset(
+    {
+        "background-color", "border", "border-collapse", "border-radius", "color",
+        "display", "font-size", "font-style", "font-weight", "height", "margin",
+        "margin-bottom", "margin-left", "margin-right", "margin-top", "max-height",
+        "max-width", "min-width", "padding", "padding-bottom", "padding-left",
+        "padding-right", "padding-top", "text-align", "text-decoration",
+        "vertical-align", "white-space", "width",
+    }
+)
+_SAFE_CSS_VALUE_RE = re.compile(r"^[#\w\s.,%()+-]+$")
+_CSS_FUNCS: frozenset[str] = frozenset({"rgb", "rgba", "hsl", "hsla"})
+_CSS_FUNC_RE = re.compile(r"([\w-]+)\s*\(")
+_CSS_NUMBER_RE = re.compile(r"(?<![#\w.])(\d*\.?\d+)([a-z%]*)")
+_CSS_NEGATIVE_RE = re.compile(r"-[\d.]")
+# Largest value accepted per unit. Viewport and unknown units are rejected, as
+# are negative values, so a box cannot be sized to the window or pulled over
+# neighboring cells.
+_CSS_UNIT_MAX: dict[str, float] = {
+    "": 1000, "px": 2000, "pt": 1500, "em": 100, "rem": 100, "ex": 200, "ch": 200,
+    "%": 1000,
+}
+
+
+def _safe_css_value(value: str) -> bool:
+    lowered = value.lower()
+    if not _SAFE_CSS_VALUE_RE.match(lowered):
+        return False
+    if any(fn not in _CSS_FUNCS for fn in _CSS_FUNC_RE.findall(lowered)):
+        return False
+    # Catches minus signs glued to a number too: "0-300px" is "0 -300px".
+    if _CSS_NEGATIVE_RE.search(lowered):
+        return False
+    for number, unit in _CSS_NUMBER_RE.findall(lowered):
+        limit = _CSS_UNIT_MAX.get(unit)
+        if limit is None or float(number) > limit:
+            return False
+    return True
+
+
+def _sanitize_style(style: str) -> str:
+    safe: list[str] = []
+    for decl in style.split(";"):
+        prop, sep, value = decl.partition(":")
+        prop, value = prop.strip().lower(), value.strip()
+        if sep and prop in _SAFE_CSS_PROPS and _safe_css_value(value):
+            safe.append(f"{prop}: {value}")
+    return "; ".join(safe)
 
 
 def _is_safe_url(url: str, *, allow_data_image: bool = False) -> bool:
@@ -187,17 +242,45 @@ def _is_safe_url(url: str, *, allow_data_image: bool = False) -> bool:
     return True
 
 
-def _format_safe_attrs(tag: str, attrs: list[tuple[str, str | None]]) -> str:
+def _namespace_attr(name: str, value: str) -> str:
+    if name == "id":
+        return _USER_PREFIX + value.strip() if value.strip() else ""
+    if name == "class":
+        return " ".join(_USER_PREFIX + c for c in value.split())
+    if name == "href" and value.startswith("#") and len(value) > 1:
+        return "#" + _USER_PREFIX + value[1:]
+    return value
+
+
+def _format_safe_attrs(
+    tag: str,
+    attrs: list[tuple[str, str | None]],
+    *,
+    markdown: bool = False,
+    asset_token: str | None = None,
+) -> str:
+    allowed = _MARKDOWN_ATTRS if markdown else _ALLOWED_ATTRS
     safe_attrs: list[str] = []
+    external_link = False
     for name, value in attrs:
         aname = name.lower()
-        if aname.startswith("on") or aname not in _ALLOWED_ATTRS:
+        if aname.startswith("on") or aname not in allowed:
             continue
         val = value or ""
         allow_img = tag == "img" and aname == "src"
         if aname in _URL_ATTRS and not _is_safe_url(val, allow_data_image=allow_img):
             continue
+        if markdown:
+            val = _sanitize_style(val) if aname == "style" else _namespace_attr(aname, val)
+            if not val and aname in ("class", "id", "style"):
+                continue
+            if allow_img and asset_token is not None:
+                val = _rewrite_asset_url(val, asset_token)
+            if tag == "a" and aname == "href" and not val.startswith("#"):
+                external_link = True
         safe_attrs.append(f' {aname}="{html.escape(val, quote=True)}"')
+    if external_link:
+        safe_attrs.append(' target="_blank" rel="noopener"')
     return "".join(safe_attrs)
 
 
@@ -214,7 +297,7 @@ class _AllowlistSanitizer(HTMLParser):
             return
         if self._drop_stack or t not in _ALLOWED_TAGS:
             return
-        self.out.append(f"<{t}{_format_safe_attrs(t, attrs)}>")
+        self.out.append(f"<{t}{self._format_attrs(t, attrs)}>")
 
     def handle_startendtag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
         t = tag.lower()
@@ -245,6 +328,49 @@ class _AllowlistSanitizer(HTMLParser):
         if not self._drop_stack:
             self.out.append(f"&#{name};")
 
+    def _format_attrs(self, tag: str, attrs: list[tuple[str, str | None]]) -> str:
+        return _format_safe_attrs(tag, attrs)
+
+
+class _MarkdownSanitizer(_AllowlistSanitizer):
+    """Raw HTML in markdown cells, with markdown attribute rules.
+
+    Unmatched end tags are dropped. open_tags holds the elements still open and
+    is shared by the HTML blocks of one cell, so markdown between them nests as
+    in Jupyter; render_markdown closes what is left at the cell end.
+    """
+
+    def __init__(self, open_tags: list[str], asset_token: str | None) -> None:
+        super().__init__()
+        self.open_tags = open_tags
+        self._asset_token = asset_token
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        t = tag.lower()
+        if not self._drop_stack and t in _ALLOWED_TAGS and t not in _VOID_TAGS:
+            self.open_tags.append(t)
+        super().handle_starttag(tag, attrs)
+
+    def handle_startendtag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        self.handle_starttag(tag, attrs)
+        self.handle_endtag(tag)
+
+    def handle_endtag(self, tag: str) -> None:
+        t = tag.lower()
+        if self._drop_stack:
+            super().handle_endtag(tag)
+            return
+        if t not in self.open_tags:
+            return
+        while True:
+            top = self.open_tags.pop()
+            self.out.append(f"</{top}>")
+            if top == t:
+                return
+
+    def _format_attrs(self, tag: str, attrs: list[tuple[str, str | None]]) -> str:
+        return _format_safe_attrs(tag, attrs, markdown=True, asset_token=self._asset_token)
+
 
 def sanitize_html(raw_html: str) -> str:
     """Sanitize untrusted HTML using an allowlist HTMLParser."""
@@ -252,6 +378,21 @@ def sanitize_html(raw_html: str) -> str:
     parser.feed(raw_html)
     parser.close()
     return "".join(parser.out)
+
+
+def _sanitize_markdown_html(raw_html: str, asset_token: str | None, open_tags: list[str]) -> str:
+    parser = _MarkdownSanitizer(open_tags, asset_token)
+    parser.feed(raw_html)
+    # An unterminated tag at the end stays visible as text instead of vanishing.
+    tail, parser.rawdata = parser.rawdata, ""
+    if tail:
+        parser.handle_data(tail)
+    parser.close()
+    return "".join(parser.out)
+
+
+def _closing_tags(tags: list[str]) -> str:
+    return "".join(f"</{t}>" for t in reversed(tags))
 
 
 def highlight_code(code: str, language: str = "python") -> str:
@@ -311,7 +452,11 @@ def _rewrite_asset_url(url: str, token: str, *, export: bool = False) -> str:
     return f"/asset?path={encoded}"
 
 
-def _render_inline(text: str, token: str = "", *, export: bool = False) -> str:
+def _render_inline(
+    text: str, token: str = "", *, export: bool = False, raw_html: bool = False
+) -> str:
+    if raw_html:
+        return _render_inline_html(text, token, export=export)
     placeholders: list[str] = []
 
     def stash(fragment: str) -> str:
@@ -344,16 +489,118 @@ def _render_inline(text: str, token: str = "", *, export: bool = False) -> str:
 
     s = re.sub(r"!\[([^\]]*)\]\(([^)]+)\)", repl_img, s)
     s = re.sub(r"\[([^\]]+)\]\(([^)]+)\)", repl_link, s)
-    s = html.escape(s)
-    s = re.sub(r"\*\*(.+?)\*\*", r"<strong>\1</strong>", s)
-    s = re.sub(r"__(.+?)__", r"<strong>\1</strong>", s)
-    s = re.sub(r"~~(.+?)~~", r"<del>\1</del>", s)
-    s = re.sub(r"(?<!\*)\*(?!\*)(.+?)(?<!\*)\*(?!\*)", r"<em>\1</em>", s)
-    s = re.sub(r"(?<!\w)_([^_]+)_(?!\w)", r"<em>\1</em>", s)
+    s = _render_emphasis(html.escape(s))
 
     for idx, frag in enumerate(placeholders):
         s = s.replace(f"\x00PH{idx}\x00", frag)
     return s
+
+
+def _render_emphasis(s: str) -> str:
+    s = re.sub(r"\*\*(.+?)\*\*", r"<strong>\1</strong>", s)
+    s = re.sub(r"__(.+?)__", r"<strong>\1</strong>", s)
+    s = re.sub(r"~~(.+?)~~", r"<del>\1</del>", s)
+    s = re.sub(r"(?<!\*)\*(?!\*)(.+?)(?<!\*)\*(?!\*)", r"<em>\1</em>", s)
+    return re.sub(r"(?<!\w)_([^_]+)_(?!\w)", r"<em>\1</em>", s)
+
+
+_INLINE_TAGS: frozenset[str] = frozenset(
+    {
+        "a", "b", "br", "code", "em", "i", "img", "kbd", "mark", "s", "small", "span",
+        "strong", "sub", "sup", "u",
+    }
+)
+_HTML_ATTR = r"""\s+[A-Za-z_:][\w.:-]*(?:\s*=\s*(?:[^\s"'=<>`]+|'[^']*'|"[^"]*"))?"""
+_HTML_TAG_RE = re.compile(
+    rf"<[A-Za-z][A-Za-z0-9-]*(?:{_HTML_ATTR})*\s*/?>|</[A-Za-z][A-Za-z0-9-]*\s*>"
+)
+_HTML_TAG_NAME_RE = re.compile(r"</?([A-Za-z][A-Za-z0-9-]*)")
+_PLACEHOLDER_RE = re.compile(r"\x00PH(\d+)\x00")
+
+
+def _render_inline_html(text: str, token: str = "", *, export: bool = False) -> str:
+    """_render_inline that also renders allowlisted inline HTML tags.
+
+    Tags are balanced within the paragraph, and link and image attributes get
+    the text as written, never a rendered tag.
+    """
+    # A fragment is finished HTML, or (name, open tag) / (name, None) for an
+    # inline tag that is balanced only once it is known to be rendered.
+    fragments: list[str | tuple[str, str | None]] = []
+    sources: list[str] = []
+    open_tags: list[str] = []
+    asset_token = None if export else token
+
+    def stash(fragment: str | tuple[str, str | None], source: str) -> str:
+        fragments.append(fragment)
+        sources.append(source)
+        return f"\x00PH{len(fragments) - 1}\x00"
+
+    def as_source(s: str) -> str:
+        return _PLACEHOLDER_RE.sub(lambda m: as_source(sources[int(m.group(1))]), s)
+
+    def emit(fragment: str | tuple[str, str | None]) -> str:
+        if isinstance(fragment, str):
+            return expand(fragment)
+        name, tag = fragment
+        if tag is not None:
+            open_tags.append(name)
+            return tag
+        if name not in open_tags:
+            return ""
+        closed: list[str] = []
+        while not closed or closed[-1] != name:
+            closed.append(open_tags.pop())
+        return "".join(f"</{t}>" for t in closed)
+
+    def expand(s: str) -> str:
+        return _PLACEHOLDER_RE.sub(lambda m: emit(fragments[int(m.group(1))]), s)
+
+    s = re.sub(
+        r"`([^`\n]+)`",
+        lambda m: stash(f"<code>{html.escape(m.group(1))}</code>", m.group(0)),
+        text.replace("\x00", "\ufffd"),
+    )
+    s = re.sub(
+        r"(?<!\$)\$(?!\$)(?!\s)([^$\n]+?)(?<!\s)\$(?!\$)",
+        lambda m: stash(render_math(as_source(m.group(1)), display=False), m.group(0)),
+        s,
+    )
+
+    def repl_tag(match: re.Match[str]) -> str:
+        raw = match.group(0)
+        name = _HTML_TAG_NAME_RE.match(raw).group(1).lower()
+        if name not in _INLINE_TAGS:
+            return raw
+        if raw.startswith("</"):
+            return stash((name, None), raw)
+        tag = _sanitize_markdown_html(as_source(raw), asset_token, [])
+        if name in _VOID_TAGS or raw.endswith("/>"):
+            return stash(tag, raw)
+        return stash((name, tag), raw)
+
+    def repl_img(match: re.Match[str]) -> str:
+        alt = html.escape(as_source(match.group(1)), quote=True)
+        raw_url = as_source(match.group(2)).strip()
+        if not _is_safe_url(raw_url, allow_data_image=True):
+            return stash(alt, match.group(0))
+        url = _rewrite_asset_url(raw_url, token, export=export)
+        return stash(f'<img src="{html.escape(url, quote=True)}" alt="{alt}">', match.group(0))
+
+    def repl_link(match: re.Match[str]) -> str:
+        label = html.escape(match.group(1))
+        raw_url = as_source(match.group(2)).strip()
+        if not _is_safe_url(raw_url, allow_data_image=False):
+            return stash(label, match.group(0))
+        href = html.escape(_namespace_attr("href", raw_url), quote=True)
+        target = "" if raw_url.startswith("#") else ' target="_blank" rel="noopener"'
+        return stash(f'<a href="{href}"{target}>{label}</a>', match.group(0))
+
+    s = _HTML_TAG_RE.sub(repl_tag, s)
+    s = re.sub(r"!\[([^\]]*)\]\(([^)]+)\)", repl_img, s)
+    s = re.sub(r"\[([^\]]+)\]\(([^)]+)\)", repl_link, s)
+    s = _render_emphasis(html.escape(s))
+    return expand(s) + _closing_tags(open_tags)
 
 
 _TABLE_SEP_RE = re.compile(r"^\s*\|?\s*:?-{3,}:?\s*(\|\s*:?-{3,}:?\s*)+\|?\s*$")
@@ -362,6 +609,72 @@ _HEADING_RE = re.compile(r"^(#{1,6})\s+(.*?)\s*#*\s*$")
 _HR_RE = re.compile(r"^\s*([-*_])(?:\s*\1){2,}\s*$")
 _UL_RE = re.compile(r"^\s*[-*+]\s+")
 _OL_RE = re.compile(r"^\s*\d+\.\s+")
+# CommonMark HTML blocks 1-5: raw until the end marker, blank lines included.
+_HTML_RAW_BLOCKS: tuple[tuple[re.Pattern[str], re.Pattern[str]], ...] = (
+    (
+        re.compile(r"<(?:pre|script|style|textarea)(?:\s|>|$)", re.IGNORECASE),
+        re.compile(r"</(?:pre|script|style|textarea)>", re.IGNORECASE),
+    ),
+    (re.compile(r"<!--"), re.compile(r"-->")),
+    (re.compile(r"<\?"), re.compile(r"\?>")),
+    (re.compile(r"<![A-Za-z]"), re.compile(r">")),
+    (re.compile(r"<!\[CDATA\["), re.compile(r"\]\]>")),
+)
+_HTML_BLOCK_START_RE = re.compile(r"</?([A-Za-z][A-Za-z0-9]*)(?:\s|/?>|$)")
+# CommonMark HTML block type 6: these may interrupt a paragraph.
+_HTML_BLOCK_TAGS: frozenset[str] = frozenset(
+    {
+        "address", "article", "aside", "base", "basefont", "blockquote", "body",
+        "caption", "center", "col", "colgroup", "dd", "details", "dialog", "dir", "div",
+        "dl", "dt", "fieldset", "figcaption", "figure", "footer", "form", "frame",
+        "frameset", "h1", "h2", "h3", "h4", "h5", "h6", "head", "header", "hr", "html",
+        "iframe", "legend", "li", "link", "main", "menu", "menuitem", "nav", "noframes",
+        "ol", "optgroup", "option", "p", "param", "search", "section", "summary",
+        "table", "tbody", "td", "tfoot", "th", "thead", "title", "tr", "track", "ul",
+    }
+)
+
+
+def _html_block_start(line: str) -> tuple[int, re.Pattern[str] | None] | None:
+    """CommonMark HTML block start as (type, end marker), or None.
+
+    Type 7 (a line holding one complete tag) only counts for tags the
+    sanitizer knows, so unknown tags such as <Tab> stay text. Indentation is
+    ignored since there are no indented code blocks here; notebooks often
+    indent raw HTML.
+    """
+    s = line.lstrip()
+    if not s.startswith("<"):
+        return None
+    for kind, (start, end) in enumerate(_HTML_RAW_BLOCKS, 1):
+        if start.match(s):
+            return kind, end
+    match = _HTML_BLOCK_START_RE.match(s)
+    if match and match.group(1).lower() in _HTML_BLOCK_TAGS:
+        return 6, None
+    match = _HTML_TAG_RE.match(s)
+    if match and not s[match.end() :].strip():
+        name = _HTML_TAG_NAME_RE.match(s).group(1).lower()
+        if name in _ALLOWED_TAGS or name in _DROP_CONTENT_TAGS:
+            return 7, None
+    return None
+
+
+def _consume_html_block(
+    lines: list[str], i: int, end: re.Pattern[str] | None
+) -> tuple[str, int]:
+    block: list[str] = []
+    if end is None:
+        while i < len(lines) and lines[i].strip():
+            block.append(lines[i])
+            i += 1
+        return "\n".join(block), i
+    while i < len(lines):
+        block.append(lines[i])
+        i += 1
+        if end.search(block[-1]):
+            break
+    return "\n".join(block), i
 
 
 def _split_table_row(line: str) -> list[str]:
@@ -402,7 +715,7 @@ def _consume_math_block(lines: list[str], i: int) -> tuple[str, int]:
 
 
 def _consume_table(
-    lines: list[str], i: int, token: str, *, export: bool
+    lines: list[str], i: int, token: str, *, export: bool, raw_html: bool
 ) -> tuple[str, int]:
     headers = _split_table_row(lines[i])
     i += 2
@@ -410,10 +723,14 @@ def _consume_table(
     while i < len(lines) and "|" in lines[i] and lines[i].strip():
         rows.append(_split_table_row(lines[i]))
         i += 1
-    th = "".join(f"<th>{_render_inline(h, token, export=export)}</th>" for h in headers)
+    th = "".join(
+        f"<th>{_render_inline(h, token, export=export, raw_html=raw_html)}</th>" for h in headers
+    )
     body = "".join(
         "<tr>"
-        + "".join(f"<td>{_render_inline(c, token, export=export)}</td>" for c in r)
+        + "".join(
+            f"<td>{_render_inline(c, token, export=export, raw_html=raw_html)}</td>" for c in r
+        )
         + "</tr>"
         for r in rows
     )
@@ -425,17 +742,26 @@ def _consume_table(
 
 
 def _consume_list(
-    lines: list[str], i: int, pat: re.Pattern[str], tag: str, token: str, *, export: bool
+    lines: list[str],
+    i: int,
+    pat: re.Pattern[str],
+    tag: str,
+    token: str,
+    *,
+    export: bool,
+    raw_html: bool,
 ) -> tuple[str, int]:
     items: list[str] = []
     while i < len(lines) and pat.match(lines[i]):
         items.append(pat.sub("", lines[i]))
         i += 1
-    li_html = "".join(f"<li>{_render_inline(it, token, export=export)}</li>" for it in items)
+    li_html = "".join(
+        f"<li>{_render_inline(it, token, export=export, raw_html=raw_html)}</li>" for it in items
+    )
     return f"<{tag}>{li_html}</{tag}>", i
 
 
-def _starts_block(lines: list[str], i: int) -> bool:
+def _starts_block(lines: list[str], i: int, raw_html: bool) -> bool:
     line = lines[i]
     if not line.strip():
         return True
@@ -448,15 +774,25 @@ def _starts_block(lines: list[str], i: int) -> bool:
         or _OL_RE.match(line)
     ):
         return True
+    if raw_html:
+        html_start = _html_block_start(line)
+        if html_start and html_start[0] != 7:
+            return True
     return "|" in line and i + 1 < len(lines) and bool(_TABLE_SEP_RE.match(lines[i + 1]))
 
 
-def render_markdown(text: str, token: str = "", *, export: bool = False) -> str:
-    """Clean pure-Python Markdown renderer (headings, fences, lists, tables, math)."""
+def render_markdown(
+    text: str, token: str = "", *, export: bool = False, raw_html: bool = False
+) -> str:
+    """Clean pure-Python Markdown renderer (headings, fences, lists, tables, math).
+
+    With raw_html, HTML blocks and inline tags go through the allowlist sanitizer.
+    """
     lines = text.replace("\r\n", "\n").split("\n")
     n = len(lines)
     i = 0
     out: list[str] = []
+    open_tags: list[str] = []
 
     while i < n:
         line = lines[i]
@@ -473,10 +809,16 @@ def render_markdown(text: str, token: str = "", *, export: bool = False) -> str:
             frag, i = _consume_math_block(lines, i)
             out.append(frag)
             continue
+        html_start = _html_block_start(line) if raw_html else None
+        if html_start:
+            block, i = _consume_html_block(lines, i, html_start[1])
+            out.append(_sanitize_markdown_html(block, None if export else token, open_tags))
+            continue
         head_m = _HEADING_RE.match(line)
         if head_m:
             lvl = len(head_m.group(1))
-            out.append(f"<h{lvl}>{_render_inline(head_m.group(2), token, export=export)}</h{lvl}>")
+            heading = _render_inline(head_m.group(2), token, export=export, raw_html=raw_html)
+            out.append(f"<h{lvl}>{heading}</h{lvl}>")
             i += 1
             continue
         if _HR_RE.match(line):
@@ -488,29 +830,36 @@ def render_markdown(text: str, token: str = "", *, export: bool = False) -> str:
             while i < n and re.match(r"^\s*>", lines[i]):
                 bq.append(re.sub(r"^\s*>\s?", "", lines[i]))
                 i += 1
-            inner = render_markdown("\n".join(bq), token, export=export)
+            inner = render_markdown("\n".join(bq), token, export=export, raw_html=raw_html)
             out.append(f"<blockquote>{inner}</blockquote>")
             continue
         if "|" in line and i + 1 < n and _TABLE_SEP_RE.match(lines[i + 1]):
-            frag, i = _consume_table(lines, i, token, export=export)
+            frag, i = _consume_table(lines, i, token, export=export, raw_html=raw_html)
             out.append(frag)
             continue
         if _UL_RE.match(line):
-            frag, i = _consume_list(lines, i, _UL_RE, "ul", token, export=export)
+            frag, i = _consume_list(
+                lines, i, _UL_RE, "ul", token, export=export, raw_html=raw_html
+            )
             out.append(frag)
             continue
         if _OL_RE.match(line):
-            frag, i = _consume_list(lines, i, _OL_RE, "ol", token, export=export)
+            frag, i = _consume_list(
+                lines, i, _OL_RE, "ol", token, export=export, raw_html=raw_html
+            )
             out.append(frag)
             continue
 
         para = [line]
         i += 1
-        while i < n and not _starts_block(lines, i):
+        while i < n and not _starts_block(lines, i, raw_html):
             para.append(lines[i])
             i += 1
-        out.append(f"<p>{_render_inline(chr(10).join(para), token, export=export)}</p>")
+        para_html = _render_inline(chr(10).join(para), token, export=export, raw_html=raw_html)
+        out.append(f"<p>{para_html}</p>")
 
+    if open_tags:
+        out.append(_closing_tags(open_tags))
     return "\n".join(out)
 
 
@@ -665,6 +1014,7 @@ def render_cell_html(
     report: bool = False,
     active: bool = False,
     export: bool = False,
+    raw_html: bool = False,
 ) -> str:
     idx = int(cell.get("index", 0))
     cell_type = str(cell.get("cell_type", "code"))
@@ -678,7 +1028,7 @@ def render_cell_html(
     cls_str = " ".join(classes)
 
     if cell_type == "markdown":
-        body = render_markdown(source, token=token, export=export)
+        body = render_markdown(source, token=token, export=export, raw_html=raw_html)
         return f'<section id="cell-{idx}" class="{cls_str}" data-index="{idx}">{body}</section>'
     if cell_type == "raw":
         body = f'<pre class="raw">{html.escape(source)}</pre>'
@@ -714,6 +1064,7 @@ def render_document(
     token: str = "",
     active_index: int | None = None,
     nonce: str = "",
+    raw_html: bool = False,
 ) -> str:
     """Render full standalone HTML document from page.html template.
 
@@ -734,6 +1085,7 @@ def render_document(
             report=report,
             active=(active_index == idx),
             export=export,
+            raw_html=raw_html,
         )
         if frag:
             cell_fragments.append(frag)

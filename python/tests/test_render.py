@@ -94,6 +94,23 @@ class TestRenderHelpers(unittest.TestCase):
         self.assertIn('src="plots/a.png"', exported)
         self.assertNotIn("/asset?path=", exported)
 
+    def test_markdown_raw_html_is_text_unless_enabled(self):
+        md = (
+            "Intro <b>bold</b>\n"
+            '<div style="color: #900; position: fixed" id="top">\n'
+            '<img src="../assets/logo.png" width="150"><script>evil()</script>\n'
+            "\n"
+            "Inside the **div**"
+        )
+        self.assertIn("<p>Intro &lt;b&gt;bold&lt;/b&gt;", render.render_markdown(md))
+
+        out = render.render_markdown(md, token="tok", raw_html=True)
+        self.assertIn("<p>Intro <b>bold</b></p>", out)
+        self.assertIn('<div style="color: #900" id="user-content-top">', out)
+        self.assertIn('src="/asset?path=../assets/logo.png&amp;token=tok"', out)
+        self.assertNotIn("evil()", out)
+        self.assertTrue(out.endswith("<p>Inside the <strong>div</strong></p>\n</div>"))
+
     def test_render_traceback_buttons(self):
         tb = (
             "\x1b[31mZeroDivisionError\x1b[0m: division by zero\n"

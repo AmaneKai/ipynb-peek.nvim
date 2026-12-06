@@ -113,6 +113,21 @@ class TestHTTPAndSecurity(unittest.TestCase):
         finally:
             os.unlink(outside.name)
 
+    def test_asset_serves_project_images_with_preview_html(self):
+        root = self.tmpdir.name
+        os.mkdir(os.path.join(root, ".git"))
+        os.mkdir(os.path.join(root, "assets"))
+        os.mkdir(os.path.join(root, "week1"))
+        with open(os.path.join(root, "assets", "pic.png"), "wb") as fh:
+            fh.write(b"png")
+        self.session.notebook_dir = os.path.join(root, "week1")
+
+        st, _, _ = self._req("GET", f"/asset?path=../assets/pic.png&token={self.token}")
+        self.assertEqual(st, 403)
+        self.session.preview_html = True
+        st, data, _ = self._req("GET", f"/asset?path=../assets/pic.png&token={self.token}")
+        self.assertEqual((st, data), (200, b"png"))
+
     def test_sse_streams_initial_and_cursor_events(self):
         self.session.cmd_render(
             {

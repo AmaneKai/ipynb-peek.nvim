@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import argparse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import os
@@ -174,6 +175,20 @@ def _reconcile_cells(
     return new_cells, old_to_new
 
 
+def _project_root(path: str) -> str:
+    """Nearest ancestor holding a .git entry, else path itself. A home folder under git does not count."""
+    home = os.path.realpath(os.path.expanduser("~"))
+    current = path
+    while current != home:
+        if os.path.exists(os.path.join(current, ".git")):
+            return current
+        parent = os.path.dirname(current)
+        if parent == current:
+            break
+        current = parent
+    return path
+
+
 _ASSET_TYPES: dict[str, str] = {
     ".apng": "image/apng", ".avif": "image/avif", ".bmp": "image/bmp",
     ".gif": "image/gif", ".ico": "image/x-icon", ".jpeg": "image/jpeg",
@@ -208,6 +223,7 @@ class NotebookSession:
         self.notebook_path: str | None = None
         self.kernel_name: str = "python3"
         self.active_index: int | None = None
+        self.preview_html: bool = False
 
         self.cells: list[dict[str, Any]] = []
         self.analysis: list[dict[str, Any]] = []
@@ -270,6 +286,7 @@ class NotebookSession:
                     self.stale_map.get(idx),
                     token=self.token,
                     active=(self.active_index == idx),
+                    raw_html=self.preview_html,
                 )
                 for idx, cell in enumerate(self.cells)
             ]
@@ -288,6 +305,7 @@ class NotebookSession:
                 token=self.token,
                 active_index=self.active_index,
                 nonce=nonce,
+                raw_html=self.preview_html,
             )
 
     def _broadcast_cell(self, idx: int) -> None:
@@ -299,6 +317,7 @@ class NotebookSession:
                 self.stale_map.get(idx),
                 token=self.token,
                 active=(self.active_index == idx),
+                raw_html=self.preview_html,
             )
         self.broadcast_sse("cell", json.dumps({"index": idx, "html": frag}))
 
@@ -1116,12 +1135,14 @@ def make_handler(session: NotebookSession):
             if ctype is None:
                 self._send_bytes(403, b"Forbidden type", "text/plain; charset=utf-8")
                 return
+            # Raw HTML in markdown often points at shared images such as ../assets.
+            root = _project_root(nb_dir) if session.preview_html else nb_dir
             try:
-                common = os.path.commonpath([nb_dir, candidate])
+                common = os.path.commonpath([root, candidate])
             except ValueError:
                 self._send_bytes(403, b"Forbidden path", "text/plain; charset=utf-8")
                 return
-            if common != nb_dir or candidate == nb_dir:
+            if common != root or candidate == root:
                 self._send_bytes(403, b"Forbidden path", "text/plain; charset=utf-8")
                 return
             if not os.path.isfile(candidate):
@@ -1221,7 +1242,14 @@ def start_http_server(session: NotebookSession) -> ThreadingHTTPServer:
 
 
 def main() -> int:
+    parser = argparse.ArgumentParser(description="ipynb-peek preview and kernel server")
+    parser.add_argument(
+        "--preview-html", action="store_true", help="render raw HTML in markdown cells"
+    )
+    args = parser.parse_args()
+
     session = NotebookSession()
+    session.preview_html = args.preview_html
     httpd = start_http_server(session)
 
     def _handle_sig(_signum: int, _frame: Any) -> None:
