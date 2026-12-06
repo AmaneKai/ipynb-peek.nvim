@@ -7,6 +7,7 @@ import json
 import os
 import re
 import signal
+import socket
 import subprocess
 import sys
 import tempfile
@@ -272,17 +273,37 @@ class TestHTTPAndSecurity(unittest.TestCase):
 
 
 class TestStdioProtocol(unittest.TestCase):
-    def _spawn(self):
+    def _spawn(self, *args: str):
         server_py = os.path.join(
             os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "server.py"
         )
         return subprocess.Popen(
-            [sys.executable, "-u", server_py],
+            [sys.executable, "-u", server_py, *args],
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             text=True,
         )
+
+    def test_fixed_port_binds_and_a_taken_port_is_reported(self):
+        with socket.socket() as sock:
+            sock.bind(("127.0.0.1", 0))
+            port = sock.getsockname()[1]
+        first = self._spawn("--port", str(port))
+        try:
+            assert first.stdout
+            ready = json.loads(first.stdout.readline())
+            self.assertEqual((ready["type"], ready["port"]), ("ready", port))
+
+            second = self._spawn("--port", str(port))
+            out, _ = second.communicate(timeout=10)
+            self.assertEqual(second.returncode, 2)
+            fatal = json.loads(out.splitlines()[0])
+            self.assertEqual(fatal["type"], "fatal")
+            self.assertIn(f"port {port} is already in use", fatal["error"])
+        finally:
+            first.terminate()
+            first.communicate(timeout=10)
 
     def test_stdio_ready_sync_dag_query_and_clean_eof_exit(self):
         proc = self._spawn()

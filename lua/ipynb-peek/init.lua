@@ -35,6 +35,9 @@ M.config = {
   --- in the project (the nearest folder holding .git) instead of only the
   --- notebook's folder.
   preview_html = false,
+  --- Fixed preview port (nil = random). Forward it over SSH with
+  --- `ssh -L PORT:127.0.0.1:PORT host` and open the notified URL locally.
+  port = nil,
   keymaps = {
     open = "<leader>jo",
     close = "<leader>jc",
@@ -905,6 +908,7 @@ function M.open()
     server_script = M.config.server_script,
     python = M.config.python,
     preview_html = M.config.preview_html,
+    port = M.config.port,
     on_ready = on_ready,
     on_event = function(event)
       if not stale() then
