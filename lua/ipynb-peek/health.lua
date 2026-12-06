@@ -114,7 +114,8 @@ local function check_browser(cfg)
     end
   else
     health.warn("unrecognized `browser` config value: " .. vim.inspect(pref), {
-      'Use "default", a command table like { "surf" }, or false for headless mode',
+      'Use "default", a command table like { "surf" } or { "chromium", "--app={url}" },'
+        .. " or false for headless mode",
     })
   end
 end
