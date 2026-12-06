@@ -28,9 +28,12 @@ M.config = {
   sync_debounce_ms = 150,
   startup_timeout_ms = 10000,
   inline_status = true,
-  --- "default" (vim.ui.open), command table like { "surf" } or { "chromium", "--app={url}" }
-  --- ("{url}" is replaced, otherwise the URL is appended), or false (headless/SSH).
+  --- "default" (vim.ui.open), "app" (own window in brave/chromium/google-chrome),
+  --- command table like { "surf" } or { "chromium", "--app={url}" } ("{url}" is
+  --- replaced, otherwise the URL is appended), or false (headless/SSH).
   browser = "default",
+  --- Executable for browser = "app" (nil picks the first installed one).
+  app_browser = nil,
   --- Render raw HTML in markdown cells (sanitized) and serve images from anywhere
   --- in the project (the nearest folder holding .git) instead of only the
   --- notebook's folder.
@@ -869,7 +872,10 @@ function M.open()
   end
   local id, reason = session.begin(bufnr)
   if not id then
-    if reason == "same-buffer" then
+    if reason == "same-buffer" and M.config.browser == "app" and server.ready then
+      -- brings back a closed preview window; an open one is left as is
+      browser.open(server.url, "app", M.config)
+    elseif reason == "same-buffer" then
       vim.notify(
         "[ipynb-peek] preview already open for this notebook - :IpynbPeekClose first",
         vim.log.levels.WARN
@@ -899,7 +905,7 @@ function M.open()
       return
     end
     stop_startup_timer()
-    browser.open(server.url, M.config.browser)
+    browser.open(server.url, M.config.browser, M.config)
     warn_if_unparseable(cells.parse(bufnr))
     schedule_render(bufnr, 0)
   end
@@ -959,6 +965,7 @@ function M.close()
   stop_startup_timer()
   client.cancel_debounced()
   server.stop()
+  browser.close()
   local bufnr = session.finish()
   if bufnr and vim.api.nvim_buf_is_valid(bufnr) then
     vim.api.nvim_clear_autocmds({ group = aug, buffer = bufnr })
