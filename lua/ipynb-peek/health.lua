@@ -133,6 +133,22 @@ local function check_browser(cfg)
   end
 end
 
+local function check_markdown(cfg)
+  if not (cfg.markdown and cfg.markdown.enable) then
+    return
+  end
+  for _, lang in ipairs({ "python", "markdown", "markdown_inline" }) do
+    local ok, added = pcall(vim.treesitter.language.add, lang)
+    if ok and added then
+      health.ok("treesitter parser found: " .. lang)
+    else
+      health.warn("treesitter parser missing: " .. lang, {
+        "markdown cells need it to render as markdown in the buffer",
+      })
+    end
+  end
+end
+
 function M.check()
   health.start("ipynb-peek")
   local cfg = get_config()
@@ -141,6 +157,7 @@ function M.check()
     check_python_packages(py)
   end
   check_browser(cfg)
+  check_markdown(cfg)
 end
 
 return M

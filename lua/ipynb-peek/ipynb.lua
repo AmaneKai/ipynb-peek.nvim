@@ -1,5 +1,6 @@
 --- Pure Lua `.ipynb` <-> `# %%` buffer reader/writer (BufReadCmd / BufWriteCmd).
 local cells = require("ipynb-peek.cells")
+local markdown = require("ipynb-peek.markdown")
 local uv = vim.uv or vim.loop
 
 local M = {}
@@ -582,6 +583,7 @@ function M.read_buffer(bufnr, path)
     lines = { "# %%", "" }
   end
 
+  markdown.attach(bufnr)
   load_lines(bufnr, lines)
 
   vim.b[bufnr].ipynb_state = state
