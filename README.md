@@ -87,7 +87,11 @@ All settings are optional. These are the defaults:
 ```lua
 require("ipynb-peek").setup({
   python = nil,              -- path to Python; nil uses python3, then python
-  browser = "default",       -- "default", a command such as { "surf" }, or false (SSH)
+  browser = "default",       -- "default", "app", a command such as { "surf" }, or false (SSH)
+  app_browser = nil,         -- browser for "app"; nil picks Brave, Chromium or Chrome
+  copy_url = false,          -- with browser = false, also copy the preview address
+  port = nil,                -- preview port; nil picks a free one
+  preview_html = false,      -- show raw HTML in markdown cells
   inline_status = true,      -- show run and stale marks in the buffer
   text_objects = {},         -- false turns off the motions and text objects
   debounce_ms = 60,          -- the *_ms settings are delays in milliseconds
@@ -112,6 +116,20 @@ require("ipynb-peek").setup({
   },
 })
 ```
+
+### Preview window
+
+`browser = "app"` opens the preview in its own window, without tabs or an address bar. It needs Brave, Chromium or Chrome. On macOS, set `app_browser` to the full path of the program, for example `"/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"`.
+
+A command of your own can use `{url}`, for example `{ "chromium", "--app={url}" }`. Without `{url}`, the address goes at the end.
+
+### Over SSH
+
+Set `browser = false` and a fixed port such as `port = 8899`. On your own computer, run `ssh -L 8899:127.0.0.1:8899 host`. Then open the address that Neovim shows. With `copy_url = true`, the address also goes to your clipboard.
+
+### HTML in markdown cells
+
+With `preview_html = true`, the preview shows raw HTML in markdown cells and removes scripts and other unsafe parts. Images can then come from anywhere in the project (the folder with `.git`).
 
 ### Statusline
 

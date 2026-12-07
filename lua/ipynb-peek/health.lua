@@ -106,6 +106,19 @@ local function check_browser(cfg)
     )
   elseif pref == nil or pref == "default" then
     health.ok('browser = "default" (opens preview via vim.ui.open)')
+  elseif pref == "app" then
+    local exe = require("ipynb-peek.browser").find_app_browser(cfg.app_browser)
+    if exe then
+      health.ok('browser = "app" (own preview window via ' .. exe .. ")")
+    elseif type(cfg.app_browser) == "string" and cfg.app_browser ~= "" then
+      health.error("app_browser not executable: " .. cfg.app_browser, {
+        "Fix the path, or unset app_browser to pick brave, chromium or google-chrome",
+      })
+    else
+      health.error('browser = "app" but no Chromium-family browser found', {
+        "Install brave, chromium or google-chrome, or set app_browser",
+      })
+    end
   elseif type(pref) == "table" and type(pref[1]) == "string" then
     if vim.fn.executable(pref[1]) == 1 then
       health.ok("custom browser command found: " .. pref[1])
@@ -114,7 +127,8 @@ local function check_browser(cfg)
     end
   else
     health.warn("unrecognized `browser` config value: " .. vim.inspect(pref), {
-      'Use "default", a command table like { "surf" }, or false for headless mode',
+      'Use "default", "app", a command table like { "surf" } or { "chromium", "--app={url}" },'
+        .. " or false for headless mode",
     })
   end
 end

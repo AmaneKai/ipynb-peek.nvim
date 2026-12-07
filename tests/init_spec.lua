@@ -15,7 +15,7 @@ local server_stub = {
   stop = function() end,
 }
 package.loaded["ipynb-peek.server"] = server_stub
-package.loaded["ipynb-peek.browser"] = { open = function() end }
+package.loaded["ipynb-peek.browser"] = { open = function() end, close = function() end }
 package.loaded["ipynb-peek.client"] = {
   request = function(cmd, fields, cb)
     table.insert(requests, { cmd = cmd, fields = fields, cb = cb })

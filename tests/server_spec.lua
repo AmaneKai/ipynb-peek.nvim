@@ -1,0 +1,23 @@
+local server = require("ipynb-peek.server")
+
+describe("server.command", function()
+  it("passes --preview-html only when preview_html is set", function()
+    local opts = { server_script = "/p/server.py" }
+    assert.are.same({ "python3", "-u", "/p/server.py" }, server.command("python3", opts))
+    opts.preview_html = true
+    assert.are.same(
+      { "python3", "-u", "/p/server.py", "--preview-html" },
+      server.command("python3", opts)
+    )
+  end)
+
+  it("passes a fixed port and rejects invalid ones", function()
+    local cmd = server.command("py", { server_script = "/s.py", port = 8899 })
+    assert.are.same({ "py", "-u", "/s.py", "--port", "8899" }, cmd)
+    for _, bad in ipairs({ -1, 65536, 80.5, "8899" }) do
+      local none, err = server.command("py", { server_script = "/s.py", port = bad })
+      assert.is_nil(none)
+      assert.is_truthy(err:find("invalid port", 1, true))
+    end
+  end)
+end)

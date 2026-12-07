@@ -5,7 +5,9 @@ from __future__ import annotations
 import http.client
 import json
 import os
+import re
 import signal
+import socket
 import subprocess
 import sys
 import tempfile
@@ -51,9 +53,11 @@ class TestHTTPAndSecurity(unittest.TestCase):
         self.assertEqual(st, 403)
         st, _, _ = self._req("GET", "/?token=wrong")
         self.assertEqual(st, 403)
-        st, body, _ = self._req("GET", f"/?token={self.token}")
+        st, body, headers = self._req("GET", f"/?token={self.token}")
         self.assertEqual(st, 200)
         self.assertIn(b"EventSource", body)
+        nonce = re.search(rb'<script nonce="([^"]+)">', body).group(1).decode()
+        self.assertIn(f"script-src 'nonce-{nonce}'", headers.get("Content-Security-Policy"))
 
     def test_post_action_checks_origin_and_emits_jump(self):
         payload = json.dumps(
@@ -85,27 +89,45 @@ class TestHTTPAndSecurity(unittest.TestCase):
         )
 
     def test_asset_blocks_path_traversal_and_serves_inside_dir(self):
-        img_path = os.path.join(self.tmpdir.name, "pic.txt")
-        with open(img_path, "wb") as fh:
-            fh.write(b"hello-asset")
+        for name in ("pic.png", "notes.txt"):
+            with open(os.path.join(self.tmpdir.name, name), "wb") as fh:
+                fh.write(b"hello-asset")
 
-        st, data, _ = self._req("GET", f"/asset?path=pic.txt&token={self.token}")
+        st, data, headers = self._req("GET", f"/asset?path=pic.png&token={self.token}")
         self.assertEqual(st, 200)
         self.assertEqual(data, b"hello-asset")
+        self.assertEqual(headers.get("Content-Security-Policy"), "sandbox")
+        st, _, _ = self._req("GET", f"/asset?path=notes.txt&token={self.token}")
+        self.assertEqual(st, 403)
 
         st, _, _ = self._req("GET", f"/asset?path=../../etc/passwd&token={self.token}")
         self.assertEqual(st, 403)
 
-        outside = tempfile.NamedTemporaryFile(delete=False)
+        outside = tempfile.NamedTemporaryFile(delete=False, suffix=".png")
         outside.write(b"secret")
         outside.close()
         try:
-            link_path = os.path.join(self.tmpdir.name, "escape.txt")
+            link_path = os.path.join(self.tmpdir.name, "escape.png")
             os.symlink(outside.name, link_path)
-            st, _, _ = self._req("GET", f"/asset?path=escape.txt&token={self.token}")
+            st, _, _ = self._req("GET", f"/asset?path=escape.png&token={self.token}")
             self.assertEqual(st, 403)
         finally:
             os.unlink(outside.name)
+
+    def test_asset_serves_project_images_with_preview_html(self):
+        root = self.tmpdir.name
+        os.mkdir(os.path.join(root, ".git"))
+        os.mkdir(os.path.join(root, "assets"))
+        os.mkdir(os.path.join(root, "week1"))
+        with open(os.path.join(root, "assets", "pic.png"), "wb") as fh:
+            fh.write(b"png")
+        self.session.notebook_dir = os.path.join(root, "week1")
+
+        st, _, _ = self._req("GET", f"/asset?path=../assets/pic.png&token={self.token}")
+        self.assertEqual(st, 403)
+        self.session.preview_html = True
+        st, data, _ = self._req("GET", f"/asset?path=../assets/pic.png&token={self.token}")
+        self.assertEqual((st, data), (200, b"png"))
 
     def test_sse_streams_initial_and_cursor_events(self):
         self.session.cmd_render(
@@ -251,17 +273,37 @@ class TestHTTPAndSecurity(unittest.TestCase):
 
 
 class TestStdioProtocol(unittest.TestCase):
-    def _spawn(self):
+    def _spawn(self, *args: str):
         server_py = os.path.join(
             os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "server.py"
         )
         return subprocess.Popen(
-            [sys.executable, "-u", server_py],
+            [sys.executable, "-u", server_py, *args],
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             text=True,
         )
+
+    def test_fixed_port_binds_and_a_taken_port_is_reported(self):
+        with socket.socket() as sock:
+            sock.bind(("127.0.0.1", 0))
+            port = sock.getsockname()[1]
+        first = self._spawn("--port", str(port))
+        try:
+            assert first.stdout
+            ready = json.loads(first.stdout.readline())
+            self.assertEqual((ready["type"], ready["port"]), ("ready", port))
+
+            second = self._spawn("--port", str(port))
+            out, _ = second.communicate(timeout=10)
+            self.assertEqual(second.returncode, 2)
+            fatal = json.loads(out.splitlines()[0])
+            self.assertEqual(fatal["type"], "fatal")
+            self.assertIn(f"port {port} is already in use", fatal["error"])
+        finally:
+            first.terminate()
+            first.communicate(timeout=10)
 
     def test_stdio_ready_sync_dag_query_and_clean_eof_exit(self):
         proc = self._spawn()
