@@ -92,6 +92,10 @@ require("ipynb-peek").setup({
   copy_url = false,          -- with browser = false, also copy the preview address
   port = nil,                -- preview port; nil picks a free one
   preview_html = false,      -- show raw HTML in markdown cells
+  markdown = {
+    enable = false,          -- show markdown cells as markdown in Neovim
+    conceal_prefix = true,   -- hide the "# " at the start of their lines
+  },
   inline_status = true,      -- show run and stale marks in the buffer
   text_objects = {},         -- false turns off the motions and text objects
   debounce_ms = 60,          -- the *_ms settings are delays in milliseconds
@@ -130,6 +134,14 @@ Set `browser = false` and a fixed port such as `port = 8899`. On your own comput
 ### HTML in markdown cells
 
 With `preview_html = true`, the preview shows raw HTML in markdown cells and removes scripts and other unsafe parts. Images can then come from anywhere in the project (the folder with `.git`).
+
+### Markdown cells in Neovim
+
+With `markdown = true`, markdown cells get markdown highlighting in the buffer. The `# ` at the start of each line is hidden, and normally shows again on the cursor line. The saved file does not change.
+
+This needs the `python`, `markdown` and `markdown_inline` treesitter parsers (`html` for HTML blocks), and treesitter highlighting for Python. `:checkhealth ipynb-peek` tells you what is missing. Call `setup()` when Neovim starts. To turn the option off again, restart Neovim.
+
+All markdown cells are read as one document. A code fence or HTML comment left open in one cell runs on into the next markdown cell.
 
 ### Statusline
 
