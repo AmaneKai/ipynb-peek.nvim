@@ -243,6 +243,7 @@ class NotebookSession:
         self.line_sync: bool = False
         self.cursor: dict[str, Any] | None = None
         self.preview_apps: bool = False
+        self.theme_css: str = ""
 
         self.cells: list[dict[str, Any]] = []
         self.analysis: list[dict[str, Any]] = []
@@ -314,10 +315,11 @@ class NotebookSession:
                     line_sync=self.line_sync,
                     own_port=self.port,
                     app_outputs=self._app_outputs(),
+                    tokens=bool(self.theme_css),
                 )
                 for idx, cell in enumerate(self.cells)
             ]
-            return "\n".join(frags)
+            return render.theme_style(self.theme_css) + "\n".join(frags)
 
     def render_page(
         self, *, report: bool = False, export: bool = False, nonce: str = ""
@@ -336,6 +338,7 @@ class NotebookSession:
                 line_sync=self.line_sync,
                 own_port=self.port,
                 app_outputs=self._app_outputs(),
+                theme=self.theme_css,
             )
 
     def _broadcast_cell(self, idx: int) -> None:
@@ -351,6 +354,7 @@ class NotebookSession:
                 line_sync=self.line_sync,
                 own_port=self.port,
                 app_outputs=self._app_outputs(),
+                tokens=bool(self.theme_css),
             )
         self.broadcast_sse("cell", json.dumps({"index": idx, "html": frag}))
 
@@ -517,6 +521,12 @@ class NotebookSession:
                 self.active_index = idx
                 self.cursor = payload
             self.broadcast_sse("cursor", json.dumps(echo or payload))
+        return {"ok": True}
+
+    def cmd_theme(self, msg: dict[str, Any]) -> dict[str, Any]:
+        with self.lock:
+            self.theme_css = render.theme_css(msg)
+        self.broadcast_sse("full", self.render_notebook_html())
         return {"ok": True}
 
     def cmd_dag_query(self, msg: dict[str, Any]) -> dict[str, Any]:
@@ -1123,6 +1133,7 @@ class NotebookSession:
             "variables": self.cmd_variables,
             "input": self.cmd_input,
             "cursor": self.cmd_cursor,
+            "theme": self.cmd_theme,
             "export": self.cmd_export,
             "print": self.cmd_print,
         }

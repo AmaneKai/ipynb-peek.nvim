@@ -206,6 +206,23 @@ class TestRenderHelpers(unittest.TestCase):
         self.assertIn("hello", report_html)
         self.assertIn("<h1>Report</h1>", report_html)
 
+    @unittest.skipUnless(render.HAS_PYGMENTS, "needs pygments")
+    def test_theme_paints_page_and_tags_tokens(self):
+        colors = {"bg": "#1E2127", "k": "#c678dd", "fg": "red;}a{"}
+        css = render.theme_css({"mode": "dark", "colors": colors, "bold": ["k"]})
+        self.assertIn("color-scheme:dark;--bg:#1e2127;--fg:#e6edf3", css)
+        self.assertIn(".codehilite .kfn{color:#c678dd;font-style:normal;font-weight:700}", css)
+        self.assertNotIn("red", css)
+        self.assertEqual(render.theme_css({"mode": "sepia"}), "")
+
+        source = "class Point:\n    def __init__(self, x=MAX):\n        run(Point(x))"
+        cells = [{"cell_type": "code", "source": source}]
+        self.assertNotIn('class="n fc"', render.render_document(cells))
+        themed = render.render_document(cells, theme=css)
+        self.assertIn(f"<main id=\"notebook\"><style>{css}</style>", themed)
+        for tag in ("k kty", "fm ct", "n pa", "n no", "n fc", "n ct"):
+            self.assertIn(f'<span class="{tag}">', themed)
+
     def test_page_html_script_under_2kb(self):
         page_path = os.path.join(
             os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "page.html"
