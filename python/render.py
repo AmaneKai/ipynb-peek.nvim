@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import base64
+from collections.abc import Mapping
 import html
 from html.parser import HTMLParser
 import json
@@ -243,6 +244,60 @@ def _is_safe_url(url: str, *, allow_data_image: bool = False) -> bool:
     return True
 
 
+# Output HTML may frame a local app (Gradio, IPython IFrame) on any port but the
+# preview's own; the frame gets a fixed attribute set and its own origin.
+_FRAME_SRC_RE = re.compile(
+    r"^(https?)://(?:127\.0\.0\.1|localhost)(?::(\d{1,5}))?(?:[/?#][^\x00-\x20\x7f\\]*)?$",
+    re.IGNORECASE,
+)
+_FRAME_SIZE_RE = re.compile(r"^(\d{1,4})(px|%)?$")
+_FRAME_SANDBOX = "allow-scripts allow-forms allow-same-origin allow-popups allow-downloads"
+_FRAME_STYLE = "display:block;max-width:100%;border:1px solid var(--border);border-radius:4px"
+
+
+def _local_frame_src(src: str, own_port: int) -> str | None:
+    match = _FRAME_SRC_RE.match(src)
+    if not match:
+        return None
+    default_port = 443 if match.group(1).lower() == "https" else 80
+    port = int(match.group(2)) if match.group(2) else default_port
+    if not 0 < port < 65536 or port == own_port:
+        return None
+    return src
+
+
+def _frame_size(value: str | None, default: str) -> str:
+    match = _FRAME_SIZE_RE.match((value or "").strip().lower())
+    if not match:
+        return default
+    number, pct = int(match.group(1)), match.group(2) == "%"
+    if not 0 < number <= (100 if pct else 2000):
+        return default
+    return f"{number}%" if pct else str(number)
+
+
+def _frame_markup(
+    attrs: list[tuple[str, str | None]], mode: str, own_port: int, key: str
+) -> str:
+    """Rebuild an output iframe from its src and size, or a link to it outside the live page."""
+    values: dict[str, str] = {}
+    for name, value in attrs:
+        values.setdefault(name.lower(), value or "")
+    src = _local_frame_src(values.get("src", ""), own_port)
+    if src is None:
+        return ""
+    url = html.escape(src, quote=True)
+    if mode != "embed":
+        return f'<a href="{url}" target="_blank" rel="noopener noreferrer">{url}</a>'
+    width = _frame_size(values.get("width"), "100%")
+    height = _frame_size(values.get("height"), "500")
+    return (
+        f'<iframe src="{url}" width="{width}" height="{height}" sandbox="{_FRAME_SANDBOX}" '
+        'referrerpolicy="no-referrer" loading="lazy" allow="clipboard-read; clipboard-write" '
+        f'style="{_FRAME_STYLE}" data-frame="{html.escape(key, quote=True)}"></iframe>'
+    )
+
+
 def _namespace_attr(name: str, value: str) -> str:
     if name == "id":
         return _USER_PREFIX + value.strip() if value.strip() else ""
@@ -286,14 +341,26 @@ def _format_safe_attrs(
 
 
 class _AllowlistSanitizer(HTMLParser):
-    def __init__(self) -> None:
+    def __init__(self, frames: str = "", own_port: int = 0, frame_key: str = "") -> None:
         super().__init__(convert_charrefs=False)
         self.out: list[str] = []
         self._drop_stack: list[str] = []
+        self._frames = frames
+        self._own_port = own_port
+        self._frame_key = frame_key
+        self._frame_count = 0
+
+    def _frame(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        if tag == "iframe" and self._frames and not self._drop_stack:
+            # the page keeps a running frame across re-renders by this key
+            key = f"{self._frame_key}-{self._frame_count}"
+            self._frame_count += 1
+            self.out.append(_frame_markup(attrs, self._frames, self._own_port, key))
 
     def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
         t = tag.lower()
         if t in _DROP_CONTENT_TAGS:
+            self._frame(t, attrs)
             self._drop_stack.append(t)
             return
         if self._drop_stack or t not in _ALLOWED_TAGS:
@@ -302,6 +369,7 @@ class _AllowlistSanitizer(HTMLParser):
 
     def handle_startendtag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
         t = tag.lower()
+        self._frame(t, attrs)
         if t in _DROP_CONTENT_TAGS or self._drop_stack or t not in _ALLOWED_TAGS:
             return
         self.handle_starttag(t, attrs)
@@ -373,9 +441,19 @@ class _MarkdownSanitizer(_AllowlistSanitizer):
         return _format_safe_attrs(tag, attrs, markdown=True, asset_token=self._asset_token)
 
 
-def sanitize_html(raw_html: str) -> str:
-    """Sanitize untrusted HTML using an allowlist HTMLParser."""
-    parser = _AllowlistSanitizer()
+def sanitize_html(
+    raw_html: str, *, frames: str = "", own_port: int = 0, frame_key: str = ""
+) -> str:
+    """Sanitize untrusted HTML using an allowlist HTMLParser.
+
+    Iframes are dropped unless frames is "embed" (a sandboxed frame) or "link";
+    either way only http(s) sources on loopback, never on own_port, survive.
+    Embedding needs a known own_port; frame_key names the output the frames
+    come from.
+    """
+    if frames == "embed" and own_port <= 0:
+        frames = "link"
+    parser = _AllowlistSanitizer(frames, own_port, frame_key)
     parser.feed(raw_html)
     parser.close()
     return "".join(parser.out)
@@ -991,7 +1069,15 @@ def _render_image_link(mime: str, raw_b64: str, alt: str) -> str:
     )
 
 
-def _render_rich_data(data: dict[str, Any], token: str, *, export: bool) -> str:
+def _render_rich_data(
+    data: dict[str, Any],
+    token: str,
+    *,
+    export: bool,
+    frames: str = "",
+    own_port: int = 0,
+    frame_key: str = "",
+) -> str:
     if "image/png" in data:
         return _render_image_link("image/png", _join_text(data["image/png"]), "plot")
     if "image/jpeg" in data:
@@ -1000,7 +1086,10 @@ def _render_rich_data(data: dict[str, Any], token: str, *, export: bool) -> str:
         b64 = base64.b64encode(_join_text(data["image/svg+xml"]).encode("utf-8")).decode("ascii")
         return _render_image_link("image/svg+xml", b64, "svg")
     if "text/html" in data:
-        safe = _wrap_tables(sanitize_html(_join_text(data["text/html"])))
+        raw = _join_text(data["text/html"])
+        safe = _wrap_tables(
+            sanitize_html(raw, frames=frames, own_port=own_port, frame_key=frame_key)
+        )
         return f'<div class="output rich-html">{safe}</div>'
     if "text/markdown" in data:
         md_html = render_markdown(_join_text(data["text/markdown"]), token, export=export)
@@ -1015,7 +1104,14 @@ def _render_rich_data(data: dict[str, Any], token: str, *, export: bool) -> str:
 
 
 def render_output(
-    output: dict[str, Any], own_index: int, token: str = "", *, export: bool = False
+    output: dict[str, Any],
+    own_index: int,
+    token: str = "",
+    *,
+    export: bool = False,
+    frames: str = "",
+    own_port: int = 0,
+    frame_key: str = "",
 ) -> str:
     if not isinstance(output, dict):
         return ""
@@ -1032,7 +1128,11 @@ def render_output(
         return render_traceback(raw, own_index=own_index)
     if otype in ("execute_result", "display_data"):
         data = output.get("data")
-        return _render_rich_data(data, token, export=export) if isinstance(data, dict) else ""
+        if not isinstance(data, dict):
+            return ""
+        return _render_rich_data(
+            data, token, export=export, frames=frames, own_port=own_port, frame_key=frame_key
+        )
     return ""
 
 
@@ -1078,7 +1178,13 @@ def render_cell_html(
     export: bool = False,
     raw_html: bool = False,
     line_sync: bool = False,
+    own_port: int = 0,
+    app_outputs: Mapping[int, int] | None = None,
 ) -> str:
+    """Render one cell. app_outputs (preview_apps) maps id() of the outputs the
+    running kernel made to a stable key: local app frames in those embed on the
+    live page, and other outputs and exports link to them.
+    """
     idx = int(cell.get("index", 0))
     cell_type = str(cell.get("cell_type", "code"))
     source = _join_text(cell.get("source", ""))
@@ -1103,11 +1209,23 @@ def render_cell_html(
         return f'<section id="cell-{idx}" class="{cls_str}" data-index="{idx}">{body}</section>'
 
     outputs = cell.get("outputs") if isinstance(cell.get("outputs"), list) else []
-    rendered_outputs = [
-        rendered
-        for out in outputs
-        if (rendered := render_output(out, own_index=idx, token=token, export=export))
-    ]
+    rendered_outputs = []
+    for out in outputs:
+        frames, key = "", ""
+        if app_outputs is not None:
+            live = None if export else app_outputs.get(id(out))
+            frames, key = ("link", "") if live is None else ("embed", str(live))
+        rendered = render_output(
+            out,
+            own_index=idx,
+            token=token,
+            export=export,
+            frames=frames,
+            own_port=own_port,
+            frame_key=key,
+        )
+        if rendered:
+            rendered_outputs.append(rendered)
     if report and not rendered_outputs:
         return ""
 
@@ -1135,6 +1253,8 @@ def render_document(
     nonce: str = "",
     raw_html: bool = False,
     line_sync: bool = False,
+    own_port: int = 0,
+    app_outputs: Mapping[int, int] | None = None,
 ) -> str:
     """Render full standalone HTML document from page.html template.
 
@@ -1158,6 +1278,8 @@ def render_document(
             export=export,
             raw_html=raw_html,
             line_sync=line_sync,
+            own_port=own_port,
+            app_outputs=app_outputs,
         )
         if frag:
             cell_fragments.append(frag)

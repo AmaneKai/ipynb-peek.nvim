@@ -49,6 +49,24 @@ class TestRenderHelpers(unittest.TestCase):
         self.assertIn('src="data:image/png;base64,AAAA"', clean)
         self.assertIn("<table>", clean)
 
+    def test_output_iframes_embed_only_local_apps(self):
+        raw = (
+            '<iframe src="http://127.0.0.1:7860/" width="100%" height="500"></iframe>'
+            '<iframe src="http://127.0.0.1:8888/"></iframe>'
+            '<iframe src="https://evil.test/" />'
+        )
+        self.assertNotIn("7860", render.sanitize_html(raw))
+        embedded = render.sanitize_html(raw, frames="embed", own_port=8888, frame_key="3")
+        self.assertEqual(embedded.count("<iframe"), 1)
+        self.assertIn('<iframe src="http://127.0.0.1:7860/" width="100%" height="500"', embedded)
+        self.assertIn('sandbox="allow-scripts', embedded)
+        self.assertIn('data-frame="3-0"', embedded)
+        self.assertNotIn("8888", embedded)
+        self.assertNotIn("evil", embedded)
+        linked = render.sanitize_html(raw, frames="link", own_port=8888)
+        self.assertNotIn("<iframe", linked)
+        self.assertIn('<a href="http://127.0.0.1:7860/" target="_blank"', linked)
+
     def test_image_base64_xss_blocked(self):
         payload = 'AAAA" onload="alert(1)"><script>evil()</script>'
         out = render.render_output(

@@ -206,11 +206,18 @@ _ASSET_TYPES: dict[str, str] = {
 }
 
 
-def _page_csp(nonce: str) -> str:
+# CSP cannot exclude one port; render keeps the preview's own port out of frames.
+_APP_FRAME_SOURCES = " ".join(
+    f"{scheme}://{host}:*" for scheme in ("http", "https") for host in ("127.0.0.1", "localhost")
+)
+
+
+def _page_csp(nonce: str, apps: bool = False) -> str:
+    frame_src = _APP_FRAME_SOURCES if apps else "'none'"
     return (
         f"default-src 'self'; script-src 'nonce-{nonce}'; style-src 'self' 'unsafe-inline'; "
         "img-src 'self' data: http: https:; connect-src 'self'; object-src 'none'; "
-        "base-uri 'none'; frame-src 'none'; form-action 'self'"
+        f"base-uri 'none'; frame-src {frame_src}; form-action 'self'"
     )
 
 
@@ -235,6 +242,7 @@ class NotebookSession:
         self.preview_html: bool = False
         self.line_sync: bool = False
         self.cursor: dict[str, Any] | None = None
+        self.preview_apps: bool = False
 
         self.cells: list[dict[str, Any]] = []
         self.analysis: list[dict[str, Any]] = []
@@ -253,6 +261,11 @@ class NotebookSession:
         self._running_msgs: dict[str, dict[str, Any]] = {}
         self._pending_clear: set[int] = set()
         self._display_outputs: dict[str, list[dict[str, Any]]] = {}
+        # Rich outputs the running kernel produced, by id(), with a key the page
+        # keeps their frames by. Only these may embed local app frames, so a
+        # notebook from elsewhere cannot frame local services.
+        self._live_outputs: dict[int, tuple[int, dict[str, Any]]] = {}
+        self._live_seq = 0
         self._inspect_waiters: dict[str, tuple[threading.Event, list[str]]] = {}
 
         self._emit_fn = emit_fn or self._default_emit
@@ -299,6 +312,8 @@ class NotebookSession:
                     active=(self.active_index == idx),
                     raw_html=self.preview_html,
                     line_sync=self.line_sync,
+                    own_port=self.port,
+                    app_outputs=self._app_outputs(),
                 )
                 for idx, cell in enumerate(self.cells)
             ]
@@ -319,6 +334,8 @@ class NotebookSession:
                 nonce=nonce,
                 raw_html=self.preview_html,
                 line_sync=self.line_sync,
+                own_port=self.port,
+                app_outputs=self._app_outputs(),
             )
 
     def _broadcast_cell(self, idx: int) -> None:
@@ -332,6 +349,8 @@ class NotebookSession:
                 active=(self.active_index == idx),
                 raw_html=self.preview_html,
                 line_sync=self.line_sync,
+                own_port=self.port,
+                app_outputs=self._app_outputs(),
             )
         self.broadcast_sse("cell", json.dumps({"index": idx, "html": frag}))
 
@@ -401,6 +420,7 @@ class NotebookSession:
 
         self.cells = new_cells
         self.exec_state = new_exec
+        self._live_outputs = {}
         self._recompute_dag()
 
     def cmd_render(self, msg: dict[str, Any]) -> dict[str, Any]:
@@ -796,10 +816,24 @@ class NotebookSession:
         if msg_type == "execute_result":
             entry["execution_count"] = content.get("execution_count")
         self.cells[idx]["outputs"].append(entry)
+        if self.preview_apps:
+            self._track_live_output(entry)
         display_id = (content.get("transient") or {}).get("display_id")
         if isinstance(display_id, str):
             self._track_display_output(display_id, entry)
         self._broadcast_cell(idx)
+
+    def _track_live_output(self, entry: dict[str, Any]) -> None:
+        attached = {id(out) for cell in self.cells for out in cell["outputs"]}
+        live = {oid: kept for oid, kept in self._live_outputs.items() if oid in attached}
+        self._live_seq += 1
+        live[id(entry)] = (self._live_seq, entry)
+        self._live_outputs = live
+
+    def _app_outputs(self) -> dict[int, int] | None:
+        if not self.preview_apps:
+            return None
+        return {oid: seq for oid, (seq, _out) in self._live_outputs.items()}
 
     def _track_display_output(self, display_id: str, entry: dict[str, Any]) -> None:
         """Track an output by display_id; forget ones no cell holds so re-runs do not pile up."""
@@ -1251,7 +1285,7 @@ def make_handler(session: NotebookSession):
             if parsed.path == "/":
                 nonce = secrets.token_urlsafe(16)
                 body = session.render_page(nonce=nonce).encode("utf-8")
-                headers = {"Content-Security-Policy": _page_csp(nonce)}
+                headers = {"Content-Security-Policy": _page_csp(nonce, session.preview_apps)}
                 self._send_bytes(200, body, "text/html; charset=utf-8", headers)
             elif parsed.path == "/export":
                 self._serve_export(query)
@@ -1310,6 +1344,11 @@ def main() -> int:
     parser.add_argument(
         "--preview-html", action="store_true", help="render raw HTML in markdown cells"
     )
+    parser.add_argument(
+        "--preview-apps",
+        action="store_true",
+        help="embed local apps (Gradio, IFrame) from kernel outputs in sandboxed frames",
+    )
     parser.add_argument("--port", type=int, default=0, help="fixed port (default: random)")
     parser.add_argument(
         "--line-sync", action="store_true", help="sync the preview with the cursor line"
@@ -1319,6 +1358,7 @@ def main() -> int:
     session = NotebookSession()
     session.preview_html = args.preview_html
     session.line_sync = args.line_sync
+    session.preview_apps = args.preview_apps
     # A fixed port may still be held by the previous server while it shuts down.
     deadline = time.monotonic() + (1.5 if args.port else 0)
     while True:

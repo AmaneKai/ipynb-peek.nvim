@@ -35,6 +35,9 @@ function M.command(python, opts)
   if opts.line_sync then
     cmd[#cmd + 1] = "--line-sync"
   end
+  if opts.preview_apps then
+    cmd[#cmd + 1] = "--preview-apps"
+  end
   local port = opts.port
   if port == nil or port == 0 then
     return cmd
@@ -87,6 +90,7 @@ end
 --- opts.python: optional Python executable path/name
 --- opts.preview_html: render raw HTML in markdown cells
 --- opts.line_sync: anchor source lines in the preview and load its scroll sync
+--- opts.preview_apps: embed local apps from kernel outputs in sandboxed frames
 --- opts.port: optional fixed port (random when nil)
 --- opts.on_ready(), opts.on_event(event), opts.on_exit()
 function M.start(opts)

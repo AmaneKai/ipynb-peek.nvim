@@ -275,6 +275,33 @@ class TestHTTPAndSecurity(unittest.TestCase):
             any(e.get("type") == "kernel" and e.get("running") is False for e in self.events)
         )
 
+    def test_preview_apps_embeds_frames_from_kernel_outputs_only(self):
+        _, _, headers = self._req("GET", f"/?token={self.token}")
+        self.assertIn("frame-src 'none'", headers["Content-Security-Policy"])
+
+        self.session.preview_apps = True
+        frame = '<iframe src="http://127.0.0.1:7860/" width="100%" height="500"></iframe>'
+        saved = {"output_type": "display_data", "data": {"text/html": frame}, "metadata": {}}
+        self.session.cmd_render(
+            {"cells": [{"cell_type": "code", "source": "launch()", "outputs": [saved]}]}
+        )
+        page = self.session.render_notebook_html()
+        self.assertNotIn("<iframe", page)
+        self.assertIn('<a href="http://127.0.0.1:7860/"', page)
+
+        self.session._running_msgs["m1"] = {"index": 0, "code_hash": "h", "start_time": 0.0}
+        self.session._handle_iopub_msg(
+            {
+                "parent_header": {"msg_id": "m1"},
+                "msg_type": "display_data",
+                "content": {"data": {"text/html": frame}, "metadata": {}},
+            }
+        )
+        self.assertEqual(self.session.render_notebook_html().count("<iframe"), 1)
+        self.assertNotIn("<iframe", self.session.render_page(export=True))
+        _, _, headers = self._req("GET", f"/?token={self.token}")
+        self.assertIn("frame-src http://127.0.0.1:* ", headers["Content-Security-Policy"])
+
     def test_defensive_validation_rejects_malformed_inputs(self):
         self.assertFalse(self.session.cmd_render({"notebook": "[]"})["ok"])
         self.assertFalse(self.session.cmd_sync({"cells": "not-a-list"})["ok"])

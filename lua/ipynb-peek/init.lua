@@ -44,6 +44,9 @@ M.config = {
   --- in the project (the nearest folder holding .git) instead of only the
   --- notebook's folder.
   preview_html = false,
+  --- Embed local apps (Gradio, IPython IFrame) that a cell run shows, in
+  --- sandboxed frames; saved outputs and exports link to them instead.
+  preview_apps = false,
   --- Fixed preview port (nil = random). Forward it over SSH with
   --- `ssh -L PORT:127.0.0.1:PORT host` and open the notified URL locally.
   port = nil,
@@ -1061,6 +1064,7 @@ function M.open()
     python = M.config.python,
     preview_html = M.config.preview_html,
     line_sync = sync_mode() ~= "off",
+    preview_apps = M.config.preview_apps,
     port = M.config.port,
     on_ready = on_ready,
     on_event = function(event)
