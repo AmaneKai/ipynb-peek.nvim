@@ -23,6 +23,9 @@ package.loaded["ipynb-peek.client"] = {
   debounce = function(_, _, callback)
     callback()
   end,
+  throttle = function(_, _, callback)
+    callback()
+  end,
   debounced_request = function() end,
   cancel_key = function(key)
     table.insert(cancelled_keys, key)
@@ -283,5 +286,40 @@ describe("M.open / M.close regressions", function()
 
     last_start_opts.on_exit()
     assert.are.equal("idle", session.state)
+  end)
+end)
+
+describe("line_sync", function()
+  after_each(function()
+    M.close()
+    M.config.line_sync = "off"
+  end)
+
+  local function cursor_after_move(mode)
+    M.config.line_sync = mode or M.config.line_sync
+    local bufnr = make_buffer({ "# %%", "a = 1", "b = 2" }, vim.fn.tempname() .. ".ipynb")
+    M.open()
+    last_start_opts.on_ready()
+    requests = {}
+    vim.api.nvim_win_set_cursor(0, { 3, 0 })
+    vim.api.nvim_exec_autocmds("CursorMoved", { buffer = bufnr })
+    return requests[#requests].fields
+  end
+
+  it("is off by default: the preview gets the cursor cell only", function()
+    assert.are.same({ index = 0 }, cursor_after_move())
+    assert.is_false(last_start_opts.line_sync)
+    last_start_opts.on_event({ type = "preview_line", source = "scroll", index = 0, line = 1, ratio = 0.5 })
+    assert.are.equal(3, vim.api.nvim_win_get_cursor(0)[1])
+  end)
+
+  it("sends the cursor line and follows preview scrolls with both", function()
+    local fields = cursor_after_move("both")
+    assert.are.equal(2, fields.line)
+    assert.is_true(fields.follow)
+    assert.is_true(last_start_opts.line_sync)
+    last_start_opts.on_event({ type = "preview_line", source = "scroll", index = 0, line = 1, ratio = 0.5 })
+    assert.are.equal(2, vim.api.nvim_win_get_cursor(0)[1])
+    assert.are.equal("preview", requests[#requests].fields.from)
   end)
 end)

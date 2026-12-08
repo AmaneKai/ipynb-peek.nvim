@@ -7,6 +7,7 @@ import argparse
 import errno
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
+import math
 import os
 import queue
 import re
@@ -79,6 +80,13 @@ def _safe_int(val: Any, default: int | None = None) -> int | None:
         return int(val)
     except (TypeError, ValueError):
         return default
+
+
+def _unit(val: Any) -> float | None:
+    """A finite number clamped to 0..1, else None."""
+    if isinstance(val, bool) or not isinstance(val, (int, float)) or not math.isfinite(val):
+        return None
+    return round(min(1.0, max(0.0, float(val))), 4)
 
 
 def _normalize_src(raw: Any) -> str:
@@ -225,6 +233,8 @@ class NotebookSession:
         self.kernel_name: str = "python3"
         self.active_index: int | None = None
         self.preview_html: bool = False
+        self.line_sync: bool = False
+        self.cursor: dict[str, Any] | None = None
 
         self.cells: list[dict[str, Any]] = []
         self.analysis: list[dict[str, Any]] = []
@@ -288,6 +298,7 @@ class NotebookSession:
                     token=self.token,
                     active=(self.active_index == idx),
                     raw_html=self.preview_html,
+                    line_sync=self.line_sync,
                 )
                 for idx, cell in enumerate(self.cells)
             ]
@@ -307,6 +318,7 @@ class NotebookSession:
                 active_index=self.active_index,
                 nonce=nonce,
                 raw_html=self.preview_html,
+                line_sync=self.line_sync,
             )
 
     def _broadcast_cell(self, idx: int) -> None:
@@ -319,6 +331,7 @@ class NotebookSession:
                 token=self.token,
                 active=(self.active_index == idx),
                 raw_html=self.preview_html,
+                line_sync=self.line_sync,
             )
         self.broadcast_sse("cell", json.dumps({"index": idx, "html": frag}))
 
@@ -465,9 +478,25 @@ class NotebookSession:
     def cmd_cursor(self, msg: dict[str, Any]) -> dict[str, Any]:
         idx = _safe_int(msg.get("index"))
         if idx is not None:
+            payload: dict[str, Any] = {"index": idx}
+            line = _safe_int(msg.get("line"))
+            ratio = _unit(msg.get("ratio"))
+            echo = None
+            if self.line_sync and line is not None and line >= 0 and ratio is not None:
+                # line 0 is the cell marker, `lines` the body length and `ratio`
+                # the cursor row as a fraction of the editor window height
+                payload["line"] = line
+                payload["lines"] = max(line, _safe_int(msg.get("lines")) or 0)
+                payload["ratio"] = ratio
+                if msg.get("follow") is True:
+                    payload["follow"] = True
+                if msg.get("from") in ("preview", "click"):
+                    # the editor followed the page: the page marks the line, but stays put
+                    echo = {**payload, "from": msg["from"]}
             with self.lock:
                 self.active_index = idx
-            self.broadcast_sse("cursor", json.dumps({"index": idx}))
+                self.cursor = payload
+            self.broadcast_sse("cursor", json.dumps(echo or payload))
         return {"ok": True}
 
     def cmd_dag_query(self, msg: dict[str, Any]) -> dict[str, Any]:
@@ -998,6 +1027,26 @@ class NotebookSession:
                 return self.exec_count_to_cell[ec]
         return _safe_int(payload.get("own_index"))
 
+    def _preview_line(self, source: str, payload: dict[str, Any]) -> dict[str, Any]:
+        """The page asks the editor to show a source line at `ratio` of its window height.
+
+        `line` is the offset from the cell marker. With `tail` the target lies that far
+        into the cell's lines from `line` on (the stretch below its last anchor).
+        """
+        idx = _safe_int(payload.get("index"))
+        line = _safe_int(payload.get("line"))
+        ratio = _unit(payload.get("ratio"))
+        if idx is None or idx < 0 or line is None or line < 0 or ratio is None:
+            return {"ok": False, "error": "invalid line position"}
+        event: dict[str, Any] = {
+            "type": "preview_line", "source": source, "index": idx, "line": line, "ratio": ratio
+        }
+        tail = _unit(payload.get("tail"))
+        if tail is not None:
+            event["tail"] = tail
+        self.emit(event)
+        return {"ok": True}
+
     def handle_browser_action(self, payload: dict[str, Any]) -> dict[str, Any]:
         if not isinstance(payload, dict):
             return {"ok": False, "error": "payload must be an object"}
@@ -1006,6 +1055,8 @@ class NotebookSession:
             return self.cmd_interrupt({})
         if action == "stdin":
             return self.cmd_input({"value": payload.get("value", "")})
+        if self.line_sync and action in ("scroll", "click"):
+            return self._preview_line(action, payload)
         if action != "jump":
             return {"ok": False, "error": f"unknown action: {action}"}
 
@@ -1168,6 +1219,11 @@ def make_handler(session: NotebookSession):
             q = session.add_sse_client()
             try:
                 self._write_sse("full", session.render_notebook_html())
+                with session.lock:
+                    cursor = session.cursor if session.line_sync else None
+                if cursor:
+                    # a page opened or reconnected lands on the cursor line
+                    self._write_sse("cursor", json.dumps(cursor))
                 while not session.shutdown_event.is_set():
                     try:
                         item = q.get(timeout=15.0)
@@ -1254,10 +1310,14 @@ def main() -> int:
         "--preview-html", action="store_true", help="render raw HTML in markdown cells"
     )
     parser.add_argument("--port", type=int, default=0, help="fixed port (default: random)")
+    parser.add_argument(
+        "--line-sync", action="store_true", help="sync the preview with the cursor line"
+    )
     args = parser.parse_args()
 
     session = NotebookSession()
     session.preview_html = args.preview_html
+    session.line_sync = args.line_sync
     # A fixed port may still be held by the previous server while it shuts down.
     deadline = time.monotonic() + (1.5 if args.port else 0)
     while True:

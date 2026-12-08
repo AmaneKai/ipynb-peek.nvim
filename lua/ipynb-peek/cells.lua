@@ -149,6 +149,58 @@ function M.cell_index_at(parsed, line)
   return nil
 end
 
+--- Position of buffer `line` inside its cell: 0-based cell index, offset from
+--- the `# %%` marker (0 is the marker itself) and the number of body lines.
+function M.line_in_cell(parsed, line)
+  local index, cell = M.cell_index_at(parsed, line)
+  if index == nil then
+    return nil
+  end
+  return index, line - cell.start_line, cell.end_line - cell.start_line
+end
+
+--- Buffer row of line `line` of cell `cell_index` (0 is the marker), clamped to the
+--- cell. With `tail` (0..1) the target lies that far into the cell's lines from
+--- `line` on. Returns nil for a cell or line that is not there.
+function M.line_row(bufnr, cell_index, line, tail)
+  local cell = type(cell_index) == "number" and M.parse(bufnr)[cell_index + 1]
+  if not cell or type(line) ~= "number" then
+    return nil
+  end
+  local lines = cell.end_line - cell.start_line
+  local offset = line
+  if type(tail) == "number" then
+    offset = line + math.floor(tail * math.max(0, lines - line + 1))
+  end
+  local row = cell.start_line + math.max(0, math.min(offset, lines))
+  return math.min(row, vim.api.nvim_buf_line_count(bufnr))
+end
+
+--- Moves the cursor of `win` to the line_row() target and scrolls so it sits at
+--- `ratio` of the window height, as near as wrapping, virtual lines and 'scrolloff'
+--- allow. Returns the buffer row, or nil.
+function M.place_line(win, bufnr, cell_index, line, tail, ratio)
+  local row = M.line_row(bufnr, cell_index, line, tail)
+  if not row or type(ratio) ~= "number" then
+    return nil
+  end
+  local height = vim.api.nvim_win_get_height(win)
+  local want = math.max(1, math.min(height, math.floor(ratio * height) + 1))
+  vim.api.nvim_win_call(win, function()
+    local top = math.max(1, row - want + 1)
+    -- winline() counts wrapped rows and virtual lines, so settle on the real offset
+    for _ = 1, 3 do
+      vim.fn.winrestview({ lnum = row, topline = top, topfill = 0 })
+      local next_top = math.max(1, math.min(row, vim.fn.line("w0") + vim.fn.winline() - want))
+      if next_top == top then
+        break
+      end
+      top = next_top
+    end
+  end)
+  return row
+end
+
 function M.cell_after(parsed, index)
   return parsed[index + 2]
 end
