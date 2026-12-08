@@ -293,6 +293,7 @@ describe("line_sync", function()
   after_each(function()
     M.close()
     M.config.line_sync = "off"
+    vim.cmd("silent! only")
   end)
 
   local function cursor_after_move(mode)
@@ -321,5 +322,31 @@ describe("line_sync", function()
     last_start_opts.on_event({ type = "preview_line", source = "scroll", index = 0, line = 1, ratio = 0.5 })
     assert.are.equal(2, vim.api.nvim_win_get_cursor(0)[1])
     assert.are.equal("preview", requests[#requests].fields.from)
+  end)
+
+  it("focuses the notebook window on a double click with both, not by default", function()
+    local fired = {}
+    vim.api.nvim_create_autocmd("User", {
+      pattern = "IpynbPeekFocus",
+      callback = function(ev)
+        table.insert(fired, ev.data)
+      end,
+    })
+    local focus = { type = "preview_line", source = "focus", index = 0, line = 1, ratio = 0.5 }
+    local bufnr = make_buffer({ "# %%", "a = 1", "b = 2" }, vim.fn.tempname() .. ".ipynb")
+    M.open()
+    last_start_opts.on_ready()
+    last_start_opts.on_event(focus)
+    assert.are.equal(0, #fired)
+    M.close()
+
+    M.config.line_sync = "both"
+    M.open()
+    last_start_opts.on_ready()
+    vim.cmd("vsplit | enew")
+    last_start_opts.on_event(focus)
+    assert.are.equal(bufnr, vim.api.nvim_get_current_buf())
+    assert.are.equal(2, vim.api.nvim_win_get_cursor(0)[1])
+    assert.are.same({ bufnr = bufnr, cell = 1, line = 2 }, fired[1])
   end)
 end)

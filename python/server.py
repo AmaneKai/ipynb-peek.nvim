@@ -1032,6 +1032,7 @@ class NotebookSession:
 
         `line` is the offset from the cell marker. With `tail` the target lies that far
         into the cell's lines from `line` on (the stretch below its last anchor).
+        A "focus" (double click) also asks the editor to take focus there.
         """
         idx = _safe_int(payload.get("index"))
         line = _safe_int(payload.get("line"))
@@ -1055,7 +1056,7 @@ class NotebookSession:
             return self.cmd_interrupt({})
         if action == "stdin":
             return self.cmd_input({"value": payload.get("value", "")})
-        if self.line_sync and action in ("scroll", "click"):
+        if self.line_sync and action in ("scroll", "click", "focus"):
             return self._preview_line(action, payload)
         if action != "jump":
             return {"ok": False, "error": f"unknown action: {action}"}

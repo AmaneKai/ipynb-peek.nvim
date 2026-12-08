@@ -26,7 +26,8 @@ M.config = {
   debounce_ms = 60,
   cursor_debounce_ms = 50,
   --- "off": the preview follows the cursor cell. "forward": it follows the cursor
-  --- line. "both": also, scrolling or clicking the preview moves the cursor.
+  --- line. "both": also, scrolling or clicking the preview moves the cursor, and a
+  --- double click focuses the notebook window (User event IpynbPeekFocus).
   line_sync = "off",
   sync_debounce_ms = 150,
   startup_timeout_ms = 10000,
@@ -800,6 +801,60 @@ local function follow_preview(bufnr, decoded)
   send_cursor(bufnr, win, click and "click" or "preview")
 end
 
+--- The given window, or when it floats (hover, picker, terminal) the first one in
+--- the tabpage that does not.
+local function normal_win(win)
+  if vim.api.nvim_win_get_config(win).relative == "" then
+    return win
+  end
+  for _, w in ipairs(vim.api.nvim_tabpage_list_wins(0)) do
+    if vim.api.nvim_win_get_config(w).relative == "" then
+      return w
+    end
+  end
+end
+
+--- A double click in the preview with line_sync = "both": the notebook window becomes
+--- current, from another tabpage too, with the cursor on the clicked line as a click
+--- places it, then IpynbPeekFocus lets the user's config raise the terminal. An
+--- insert begun in another buffer ends there instead of moving into the notebook.
+--- A notebook on no window opens in the current one, or in a normal one when the
+--- current one floats. On the command line, at a prompt or with an operator
+--- pending nothing moves, and the event still fires.
+local function focus_preview(bufnr, decoded)
+  local row = cells.line_row(bufnr, decoded.index, decoded.line, decoded.tail)
+  if sync_mode() ~= "both" or not row then
+    return
+  end
+  local mode = vim.api.nvim_get_mode()
+  -- a pending operator would take its motion in the notebook
+  if not mode.blocking and not mode.mode:match("^[cr]") and not mode.mode:match("^no") then
+    local cur = vim.api.nvim_get_current_win()
+    local win = notebook_win(bufnr) or vim.fn.win_findbuf(bufnr)[1]
+    if win ~= cur and mode.mode:match("^[iR]") then
+      vim.cmd.stopinsert()
+    end
+    if not win then
+      win = normal_win(cur)
+      -- 'winfixbuf' or the cmdline window can refuse the switch
+      if win and not pcall(vim.api.nvim_win_set_buf, win, bufnr) then
+        win = nil
+      end
+    end
+    if win and win ~= cur then
+      pcall(vim.api.nvim_set_current_win, win)
+    end
+    if win and cells.place_line(win, bufnr, decoded.index, decoded.line, decoded.tail, decoded.ratio) then
+      send_cursor(bufnr, win, "click")
+    end
+  end
+  vim.api.nvim_exec_autocmds("User", {
+    pattern = "IpynbPeekFocus",
+    modeline = false,
+    data = { bufnr = bufnr, cell = decoded.index + 1, line = row },
+  })
+end
+
 local function handle_event(bufnr, decoded)
   if type(decoded) ~= "table" or not vim.api.nvim_buf_is_valid(bufnr) then
     return
@@ -807,6 +862,8 @@ local function handle_event(bufnr, decoded)
   local etype = decoded.type
   if etype == "jump_cell_line" then
     cells.jump_to_cell_in_window(nil, bufnr, decoded.cell_index, decoded.line_offset, true)
+  elseif etype == "preview_line" and decoded.source == "focus" then
+    focus_preview(bufnr, decoded)
   elseif etype == "preview_line" then
     follow_preview(bufnr, decoded)
   elseif etype == "goto_cell" then

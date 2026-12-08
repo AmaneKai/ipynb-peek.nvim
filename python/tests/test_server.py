@@ -141,9 +141,10 @@ class TestHTTPAndSecurity(unittest.TestCase):
         self.session.cmd_cursor(cursor)
         self.session.cmd_cursor({**cursor, "from": "preview"})
         self.assertTrue(self.session.handle_browser_action(scroll)["ok"])
+        self.assertTrue(self.session.handle_browser_action({**scroll, "action": "focus"})["ok"])
         self.assertEqual(sent, [{"index": 1}, cursor, {**cursor, "from": "preview"}])
         self.assertEqual(
-            self.events[-1],
+            self.events[-2],
             {"type": "preview_line", "source": "scroll", "index": 1, "line": 2, "ratio": 0.5},
         )
 

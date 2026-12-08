@@ -1,7 +1,8 @@
 // Line-level scroll sync, loaded only with line_sync on: interpolates inside and
 // between the line anchors, glides instead of jumping, keeps hands off for a
 // moment after the reader scrolls and marks the cursor line. With line_sync =
-// "both" the reader's own scrolls and clicks move the editor cursor back.
+// "both" the reader's own scrolls and clicks move the editor cursor back, and a
+// double click asks the editor to take focus at that line.
 (() => {
   const nb = document.getElementById("notebook");
   const bar = document.querySelector("header.bar");
@@ -9,12 +10,16 @@
   const TAU = 40; // glide time constant, ms
   const HOLD = 1000; // hands off this long after the reader scrolls, ms
   const GAP = 40; // at most one reader position per this many ms, one request in flight
+  const TRIPLE = 300; // a double click waits this long for the third press of a triple click, ms
   const token = new URLSearchParams(location.search).get("token") || "";
   let cur, cell, pos = 0, last = 0, raf = 0, own = -1, held = 0, synced = false;
   // follow: the editor takes reader positions; rho: the editor cursor's height in its
   // window, kept through a scroll so the probe does not drift with the echoes; tap: the
   // height of a click nvim has not taken yet
   let follow = false, rho = .5, tap = null, input = 0, shifted = 0, sent = "", busy = false, again = false, timer = 0, sentAt = 0;
+  // where the last press landed, to tell a double click from a double-click drag;
+  // pending: a double click's focus request until no third press can follow
+  let down = [0, 0], pending = 0;
 
   // a code line's highlight spans the code box, an empty line included
   document.head.append(Object.assign(document.createElement("style"), {
@@ -184,7 +189,7 @@
   addEventListener("resize", repin);
   addEventListener("wheel", () => { touch(); hold(); }, { passive: true });
   addEventListener("touchmove", () => { touch(); hold(); }, { passive: true });
-  addEventListener("pointerdown", touch, { passive: true });
+  addEventListener("pointerdown", e => { touch(); down = [e.clientX, e.clientY]; }, { passive: true });
   addEventListener("keydown", e => /^(Arrow|Page|Home|End| $)/.test(e.key) && (touch(), hold()));
   addEventListener("scroll", () => {
     if (Math.abs(scrollY - own) < 2) return;
@@ -210,5 +215,30 @@
     if (!hit || !hit.c.contains(e.target)) return;
     tap = Math.min(1, Math.max(0, (e.clientY - top) / (innerHeight - top)));
     post(ask("click", hit, tap)).catch(() => {});
+  });
+
+  // With line_sync = "both" a double click on the same targets, or on an output for
+  // its cell's first code line, moves the cursor like a click and asks the editor to
+  // take focus there.
+  // Its first click has already moved the cursor in mode both, so nvim stays put.
+  // Any press before the request goes drops it, so a triple click only selects.
+  addEventListener("mousedown", () => { clearTimeout(pending); pending = 0; });
+  nb.addEventListener("dblclick", e => {
+    if (!follow || e.button || Math.hypot(e.clientX - down[0], e.clientY - down[1]) > 4 || e.target.closest(skip)) return;
+    let hit = at(e.clientY), y = e.clientY;
+    if (!hit || !hit.c.contains(e.target)) return;
+    if (e.target.closest(".cell-outputs")) {
+      const a = hit.c.querySelector("[data-l]");
+      hit = { c: hit.c, line: 1 };
+      if (a && a.getClientRects().length) { const r = a.getBoundingClientRect(); y = r.top + r.height / 2; }
+    }
+    const top = head(), ratio = Math.min(1, Math.max(0, (y - top) / (innerHeight - top))), b = ask("focus", hit, ratio);
+    clearTimeout(pending);
+    pending = setTimeout(() => {
+      pending = 0;
+      getSelection().removeAllRanges();
+      tap = ratio;
+      post(b).catch(() => {});
+    }, TRIPLE);
   });
 })();
