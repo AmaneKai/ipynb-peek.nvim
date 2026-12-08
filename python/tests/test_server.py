@@ -299,8 +299,11 @@ class TestHTTPAndSecurity(unittest.TestCase):
         )
         self.assertEqual(self.session.render_notebook_html().count("<iframe"), 1)
         self.assertNotIn("<iframe", self.session.render_page(export=True))
-        _, _, headers = self._req("GET", f"/?token={self.token}")
+        _, body, headers = self._req("GET", f"/?token={self.token}")
         self.assertIn("frame-src http://127.0.0.1:* ", headers["Content-Security-Policy"])
+        nonce = re.search(rb'<script nonce="([^"]+)">', body).group(1)
+        self.assertEqual(body.count(b'<script nonce="' + nonce + b'">'), 2)
+        self.assertIn(b"moveBefore", body)
 
     def test_defensive_validation_rejects_malformed_inputs(self):
         self.assertFalse(self.session.cmd_render({"notebook": "[]"})["ok"])

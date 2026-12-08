@@ -33,6 +33,7 @@ except Exception:
 
 _TEMPLATE_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "page.html")
 _SYNC_JS_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "sync.js")
+_FRAMES_JS_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "frames.js")
 _BASE64_RE = re.compile(r"^[A-Za-z0-9+/=]+$")
 
 
@@ -1241,6 +1242,12 @@ def render_cell_html(
     return f'<section id="cell-{idx}" class="{cls_str}" data-index="{idx}">{inner}</section>'
 
 
+def _frames_script() -> str:
+    """Keeps local app frames running while the live page re-renders around them."""
+    with open(_FRAMES_JS_PATH, "r", encoding="utf-8") as fh:
+        return f"<script>{fh.read()}</script>"
+
+
 def render_document(
     cells: list[dict[str, Any]],
     stale_map: dict[int, dict[str, Any]] | None = None,
@@ -1289,8 +1296,9 @@ def render_document(
         doc = re.sub(r"<!--LIVE_SCRIPT-->.*?<!--/LIVE_SCRIPT-->\s*", "", doc, flags=re.DOTALL)
     else:
         qtok = urllib.parse.quote(token, safe="")
+        frames_js = _frames_script() if app_outputs is not None else ""
         doc = template.replace("<!--LIVE_BAR-->", "").replace("<!--/LIVE_BAR-->", "")
-        doc = doc.replace("<!--LIVE_SCRIPT-->", "").replace("<!--/LIVE_SCRIPT-->", "")
+        doc = doc.replace("<!--LIVE_SCRIPT-->", "").replace("<!--/LIVE_SCRIPT-->", frames_js)
         doc = doc.replace("{{TOKEN_URL}}", qtok)
         doc = doc.replace("{{TOKEN_JSON}}", json.dumps(token))
         sync_js = ""
