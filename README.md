@@ -102,6 +102,7 @@ require("ipynb-peek").setup({
   cursor_debounce_ms = 50,
   sync_debounce_ms = 150,
   startup_timeout_ms = 10000,
+  line_sync = "off",         -- "off", "forward" or "both" (see Scroll sync)
   keymaps = {
     open = "<leader>jo",
     close = "<leader>jc",
@@ -126,6 +127,15 @@ require("ipynb-peek").setup({
 `browser = "app"` opens the preview in its own window, without tabs or an address bar. It needs Brave, Chromium or Chrome. On macOS, set `app_browser` to the full path of the program, for example `"/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"`.
 
 A command of your own can use `{url}`, for example `{ "chromium", "--app={url}" }`. Without `{url}`, the address goes at the end.
+
+### Scroll sync
+
+By default the preview follows the cell under the cursor.
+
+- `line_sync = "forward"`: the preview follows the cursor line and keeps it at the same height as in the Neovim window.
+- `line_sync = "both"`: scrolling or clicking in the preview also moves the cursor. A double click on a line focuses the notebook window and fires the `User IpynbPeekFocus` event (`data = { bufnr, cell, line }`), so your config can bring the terminal to the front.
+
+Markdown cells follow by block (heading, paragraph, list item). Links, buttons and selected text are left alone. `scrolloff` limits how high or low a clicked line can sit in Neovim. The setting is read when the preview opens.
 
 ### Over SSH
 

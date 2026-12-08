@@ -3,6 +3,7 @@ local uv = vim.uv or vim.loop
 local server = require("ipynb-peek.server")
 
 local timers = {}
+local throttled = {}
 local key_generations = {}
 local cancel_generation = 0
 
@@ -23,6 +24,7 @@ end
 --- Cancels any pending debounced callback for a single `key`.
 function M.cancel_key(key)
   key_generations[key] = (key_generations[key] or 0) + 1
+  throttled[key] = nil
   local existing = timers[key]
   timers[key] = nil
   close_timer(existing)
@@ -49,6 +51,22 @@ function M.debounce(key, delay, callback)
   end)
 end
 
+--- Runs `callback` at once, then at most once per `delay` ms: calls landing
+--- inside the window collapse into one trailing run of the newest callback.
+function M.throttle(key, delay, callback)
+  if timers[key] then
+    throttled[key] = callback
+    return
+  end
+  callback()
+  M.debounce(key, delay, function()
+    local trailing = throttled[key]
+    if trailing then
+      M.throttle(key, delay, trailing)
+    end
+  end)
+end
+
 function M.debounced_request(key, delay, command_type, fields, on_result)
   M.debounce(key, delay, function()
     M.request(command_type, fields, on_result)
@@ -57,6 +75,7 @@ end
 
 function M.cancel_debounced()
   cancel_generation = cancel_generation + 1
+  throttled = {}
   for key, timer in pairs(timers) do
     timers[key] = nil
     close_timer(timer)

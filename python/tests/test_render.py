@@ -111,6 +111,23 @@ class TestRenderHelpers(unittest.TestCase):
         self.assertNotIn("evil()", out)
         self.assertTrue(out.endswith("<p>Inside the <strong>div</strong></p>\n</div>"))
 
+    def test_line_sync_anchors_only_the_live_page(self):
+        cells = [
+            {"cell_type": "code", "source": "a = 1\nb = 2"},
+            {"cell_type": "markdown", "source": "# Title\n\n- one\n- two"},
+        ]
+        plain = render.render_document(cells, token="t", nonce="n")
+        self.assertNotIn("data-l=", plain)
+        self.assertNotIn("SYNC_JS", plain)
+        self.assertEqual(plain.count("<script"), 1)
+
+        synced = render.render_document(cells, token="t", nonce="n", line_sync=True)
+        self.assertIn('<span class="ln" data-l="2">', synced)
+        self.assertIn('<h1 data-l="1">', synced)
+        self.assertIn('<li data-l="4">', synced)
+        self.assertEqual(synced.count('<script nonce="n">'), 2)
+        self.assertNotIn("data-l=", render.render_document(cells, export=True, line_sync=True))
+
     def test_render_traceback_buttons(self):
         tb = (
             "\x1b[31mZeroDivisionError\x1b[0m: division by zero\n"

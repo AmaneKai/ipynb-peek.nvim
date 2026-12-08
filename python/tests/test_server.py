@@ -129,6 +129,25 @@ class TestHTTPAndSecurity(unittest.TestCase):
         st, data, _ = self._req("GET", f"/asset?path=../assets/pic.png&token={self.token}")
         self.assertEqual((st, data), (200, b"png"))
 
+    def test_line_sync_cursor_and_preview_scroll(self):
+        sent = []
+        self.session.broadcast_sse = lambda event, data: sent.append(json.loads(data))
+        cursor = {"index": 1, "line": 3, "lines": 5, "ratio": 0.4, "follow": True}
+        scroll = {"action": "scroll", "index": 1, "line": 2, "ratio": 0.5}
+        self.session.cmd_cursor(cursor)
+        self.assertFalse(self.session.handle_browser_action(scroll)["ok"])
+
+        self.session.line_sync = True
+        self.session.cmd_cursor(cursor)
+        self.session.cmd_cursor({**cursor, "from": "preview"})
+        self.assertTrue(self.session.handle_browser_action(scroll)["ok"])
+        self.assertTrue(self.session.handle_browser_action({**scroll, "action": "focus"})["ok"])
+        self.assertEqual(sent, [{"index": 1}, cursor, {**cursor, "from": "preview"}])
+        self.assertEqual(
+            self.events[-2],
+            {"type": "preview_line", "source": "scroll", "index": 1, "line": 2, "ratio": 0.5},
+        )
+
     def test_sse_streams_initial_and_cursor_events(self):
         self.session.cmd_render(
             {
