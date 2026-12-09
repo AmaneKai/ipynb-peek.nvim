@@ -38,6 +38,9 @@ function M.command(python, opts)
   if opts.preview_apps then
     cmd[#cmd + 1] = "--preview-apps"
   end
+  if opts.live_outputs then
+    cmd[#cmd + 1] = "--live-outputs"
+  end
   local port = opts.port
   if port == nil or port == 0 then
     return cmd

@@ -1214,6 +1214,7 @@ function start_session(bufnr)
     preview_html = M.config.preview_html,
     line_sync = sync_mode() ~= "off",
     preview_apps = M.config.preview_apps,
+    live_outputs = M.config.output.enable,
     port = M.config.port,
     on_ready = on_ready,
     on_event = function(event)
