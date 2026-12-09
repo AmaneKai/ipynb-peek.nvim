@@ -418,4 +418,21 @@ describe("M.start and start_on_run", function()
     assert.are.same({ 1, "y = x + 1" }, { requests[3].fields.index, requests[3].fields.code })
     assert.are.same({}, browser_calls)
   end)
+
+  it("holds a run made before the startup render until the render has gone out", function()
+    local client = package.loaded["ipynb-peek.client"]
+    local debounce, render = client.debounce, nil
+    client.debounce = function(_, _, callback)
+      render = callback
+    end
+    make_buffer({ "# %%", "x = 1" }, vim.fn.tempname() .. ".ipynb")
+    M.open()
+    last_start_opts.on_ready()
+    vim.api.nvim_win_set_cursor(0, { 2, 0 })
+    M.run_cell()
+    client.debounce = debounce
+    assert.are.same({}, sent())
+    render()
+    assert.are.same({ "render", "execute" }, sent())
+  end)
 end)

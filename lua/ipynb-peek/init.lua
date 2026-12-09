@@ -125,9 +125,14 @@ local function is_session_buf_live(bufnr)
   return session.is_active() and session.bufnr == bufnr and vim.api.nvim_buf_is_valid(bufnr)
 end
 
---- `after` runs right after the render request goes out, so requests it sends
---- reach the server behind it.
-local function schedule_render(bufnr, delay, after)
+-- run requests made while the session starts, sent behind its first render
+local ready_queue = {}
+local startup_rendered = false
+
+--- The first render of a session sends the queued runs after it: it sets the
+--- kernel's working directory, and a render reaching the server after a run
+--- resets the running cell.
+local function schedule_render(bufnr, delay)
   client.debounce("render", delay == nil and M.config.debounce_ms or delay, function()
     if not is_session_buf_live(bufnr) then
       return
@@ -140,8 +145,13 @@ local function schedule_render(bufnr, delay, after)
         vim.notify("[ipynb-peek] render error: " .. tostring(decoded.error), vim.log.levels.ERROR)
       end
     end)
-    if after then
-      after()
+    if not startup_rendered then
+      startup_rendered = true
+      local queued = ready_queue
+      ready_queue = {}
+      for _, fn in ipairs(queued) do
+        fn()
+      end
     end
   end)
 end
@@ -232,18 +242,16 @@ local function require_server_ready()
   return true
 end
 
--- run requests made while the session starts, sent once its server is ready
-local ready_queue = {}
 local preview_on_ready = false
 local preview_open = false
 local start_session
 
---- Calls `fn` now when the current notebook's server is ready, or queues it
---- while that server starts (starting one first with `start_on_run`). False when
---- the request was refused, with the reason notified.
+--- Calls `fn` now when the current notebook's server is ready and has had its
+--- first render, or queues it until then (starting the server first with
+--- `start_on_run`). False when the request was refused, with the reason notified.
 local function with_server(fn)
   local bufnr = vim.api.nvim_get_current_buf()
-  if session.is_starting() and session.owns(bufnr) then
+  if session.owns(bufnr) and not startup_rendered then
     table.insert(ready_queue, fn)
     return true
   end
@@ -1133,14 +1141,7 @@ function start_session(bufnr)
       browser.open(server.url, M.config.browser, M.config)
     end
     warn_if_unparseable(cells.parse(bufnr))
-    -- queued runs go out behind the render, which sets the kernel's working directory
-    schedule_render(bufnr, 0, function()
-      local queued = ready_queue
-      ready_queue = {}
-      for _, fn in ipairs(queued) do
-        fn()
-      end
-    end)
+    schedule_render(bufnr, 0)
     -- with line sync the page lands on the cursor line before the cursor first moves
     if sync_mode() ~= "off" and vim.api.nvim_get_current_buf() == bufnr then
       send_cursor(bufnr, vim.api.nvim_get_current_win())
@@ -1249,6 +1250,7 @@ end
 
 function M.close()
   ready_queue = {}
+  startup_rendered = false
   preview_on_ready = false
   preview_open = false
   cancel_run_all()
