@@ -1,6 +1,7 @@
 --- Pure Lua `.ipynb` <-> `# %%` buffer reader/writer (BufReadCmd / BufWriteCmd).
 local cells = require("ipynb-peek.cells")
 local markdown = require("ipynb-peek.markdown")
+local output = require("ipynb-peek.output")
 local uv = vim.uv or vim.loop
 
 local M = {}
@@ -748,7 +749,7 @@ function M.update_cell_outputs(bufnr, index, execution_count, outputs)
 
   local prev_ec = entry.execution_count == nil and vim.NIL or entry.execution_count
   local changed = prev_ec ~= new_ec or not vim.deep_equal(entry.outputs or {}, new_outputs)
-  -- Writing b:ipynb_state copies the whole notebook.
+  -- A running cell reports many times; writing b:ipynb_state copies the whole notebook.
   if not changed and not moved then
     return
   end
@@ -760,6 +761,7 @@ function M.update_cell_outputs(bufnr, index, execution_count, outputs)
   if changed and not vim.bo[bufnr].modified then
     vim.bo[bufnr].modified = true
   end
+  output.update(bufnr, parsed, sources, pos, entry)
 end
 
 function M.buffer_to_json(bufnr)
@@ -864,6 +866,7 @@ function M.read_buffer(bufnr, path)
     vim.bo[bufnr].readonly = true
   end
   cells.invalidate(bufnr)
+  output.attach(bufnr, state)
 end
 
 local function full_path(path)
@@ -912,6 +915,7 @@ function M.write_buffer(bufnr, path)
 
   local _, fresh_state = M.to_lines(nb)
   vim.b[bufnr].ipynb_state = fresh_state
+  output.resync(bufnr, fresh_state.cells)
   vim.bo[bufnr].modified = false
   vim.api.nvim_exec_autocmds("BufWritePost", { buffer = bufnr, modeline = false })
 end

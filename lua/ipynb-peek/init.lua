@@ -12,6 +12,7 @@ local runtime = require("ipynb-peek.runtime")
 local textobjects = require("ipynb-peek.textobjects")
 local float = require("ipynb-peek.float")
 local theme = require("ipynb-peek.theme")
+local output = require("ipynb-peek.output")
 
 local function plugin_root()
   local source = debug.getinfo(1, "S").source
@@ -76,12 +77,45 @@ M.config = {
     next_cell = "<leader>jj",
     prev_cell = "<leader>jk",
     goto_cell = "<leader>jg",
+    toggle_output = false,
+    open_output = false,
   },
   text_objects = {},
   --- Markdown cells as markdown in the buffer (needs the python and markdown parsers).
   markdown = {
     enable = false,
     conceal_prefix = true,
+  },
+  --- Cell outputs as virtual lines under each code cell, saved ones included.
+  --- Images and HTML show as one-line stand-ins for the preview.
+  output = {
+    enable = false,
+    --- Rows an output block takes at most; one "... N more lines" row stands
+    --- for the rest, which opens in full with :IpynbPeekOutputOpen.
+    max_lines = 12,
+    --- Drawn before every row of a block.
+    gutter = "│ ",
+    --- false, or function(width, info) giving a row drawn above each block:
+    --- a string or a list of { text, hl_group } chunks, nil for none. {width}
+    --- is the window's text width; {info} has cell (1-based), execution_count
+    --- (nil when unknown) and running. The row is not counted in max_lines.
+    header = false,
+    --- Pads every row to the window's text width and draws
+    --- IpynbPeekOutputBlock over the block, so a background set on that group
+    --- shows as a solid band.
+    fill = false,
+    --- Blank rows between a cell's last line and its block, each the block's
+    --- full width in IpynbPeekOutputGap, so a background set on that group
+    --- shows as a solid row.
+    gap = 0,
+    --- false, a { text, hl_group } chunk, or function(info) giving one or nil:
+    --- the chunk ends every row of a block in the window's last text column.
+    --- {info} has bufnr, cell (1-based) and row, the 1-based line the block
+    --- hangs under. require("ipynb-peek.output").restyle(bufnr) asks again.
+    edge = false,
+    --- Columns left free at the right of every block, e.g. for a scrollbar in
+    --- the window's last column.
+    margin = 0,
   },
 }
 
@@ -93,6 +127,9 @@ function M.setup(opts)
   opts = opts or {}
   if type(opts.markdown) == "boolean" then
     opts = vim.tbl_extend("force", opts, { markdown = { enable = opts.markdown } })
+  end
+  if type(opts.output) == "boolean" then
+    opts = vim.tbl_extend("force", opts, { output = { enable = opts.output } })
   end
   M.config = vim.tbl_deep_extend("force", M.config, opts)
   local colors, bad = theme.clean(M.config.theme_colors)
@@ -107,6 +144,7 @@ function M.setup(opts)
   if M.config.markdown and M.config.markdown.enable then
     require("ipynb-peek.markdown").setup(M.config.markdown)
   end
+  output.setup(M.config.output, M.config.keymaps.open_output or nil)
 end
 
 vim.api.nvim_create_autocmd("VimLeavePre", {
@@ -654,6 +692,16 @@ function M.audit()
   end)
 end
 
+--- Shows the output block of the current notebook "on", "off" or, with
+--- "toggle" or nil, the other way.
+function M.set_output(mode)
+  output.set(vim.api.nvim_get_current_buf(), mode)
+end
+
+function M.open_output()
+  output.open(vim.api.nvim_get_current_buf(), vim.api.nvim_win_get_cursor(0)[1])
+end
+
 function M.outline()
   require("ipynb-peek.outline").open()
 end
@@ -969,8 +1017,12 @@ local function handle_event(bufnr, decoded)
     runtime.set_stale(decoded.stale or {})
     refresh_all_statuses(bufnr)
   elseif etype == "cell_status" and type(decoded.index) == "number" then
+    local was_busy = runtime.is_busy(decoded.index)
     runtime.set_cell(decoded)
     apply_cell_status(bufnr, decoded)
+    if runtime.is_busy(decoded.index) ~= was_busy then
+      output.running_changed(bufnr)
+    end
     local waiter = run_all_waiters[decoded.index]
     if waiter and decoded.status == "idle" then
       run_all_waiters[decoded.index] = nil
@@ -979,6 +1031,7 @@ local function handle_event(bufnr, decoded)
   elseif etype == "cells_status" and type(decoded.cells) == "table" then
     runtime.set_all(decoded.cells)
     apply_cells_status(bufnr, decoded.cells)
+    output.running_changed(bufnr)
   end
 end
 
@@ -1024,6 +1077,13 @@ local KEYMAP_ACTIONS = {
   next_cell = { fn = M.jump_to_next_cell, desc = "ipynb-peek: jump to next code cell" },
   prev_cell = { fn = M.jump_to_previous_cell, desc = "ipynb-peek: jump to previous code cell" },
   goto_cell = { fn = M.jump_to_cell, desc = "ipynb-peek: jump to cell number" },
+  toggle_output = {
+    fn = function()
+      M.set_output("toggle")
+    end,
+    desc = "ipynb-peek: toggle cell outputs",
+  },
+  open_output = { fn = M.open_output, desc = "ipynb-peek: open full cell output" },
 }
 
 local function apply_keymaps(bufnr)
@@ -1265,6 +1325,9 @@ function M.close()
   end
   cells.invalidate(bufnr)
   runtime.reset()
+  if bufnr then
+    output.running_changed(bufnr)
+  end
 end
 
 vim.api.nvim_create_user_command("IpynbPeekOpen", M.open, {})
@@ -1284,6 +1347,15 @@ vim.api.nvim_create_user_command("IpynbPeekInterruptKernel", M.interrupt_kernel,
 vim.api.nvim_create_user_command("IpynbPeekNextCodeCell", M.jump_to_next_cell, {})
 vim.api.nvim_create_user_command("IpynbPeekPreviousCodeCell", M.jump_to_previous_cell, {})
 vim.api.nvim_create_user_command("IpynbPeekOutline", M.outline, {})
+vim.api.nvim_create_user_command("IpynbPeekOutput", function(opts)
+  M.set_output(opts.args)
+end, {
+  nargs = "?",
+  complete = function()
+    return { "on", "off", "toggle" }
+  end,
+})
+vim.api.nvim_create_user_command("IpynbPeekOutputOpen", M.open_output, {})
 vim.api.nvim_create_user_command("IpynbPeekVariables", M.variables, {})
 vim.api.nvim_create_user_command("IpynbPeekSelectKernel", M.select_kernel, {})
 vim.api.nvim_create_user_command("IpynbPeekExport", function(opts)

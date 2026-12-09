@@ -88,6 +88,10 @@ function M.busy()
   return oldest_index, uv.now() - oldest_since
 end
 
+function M.is_busy(index)
+  return M.busy_since[index] ~= nil
+end
+
 function M.has_error(index)
   local info = M.cells[index]
   return info ~= nil and info.has_error == true
