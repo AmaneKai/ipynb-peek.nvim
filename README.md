@@ -92,6 +92,9 @@ require("ipynb-peek").setup({
   copy_url = false,          -- with browser = false, also copy the preview address
   port = nil,                -- preview port; nil picks a free one
   preview_html = false,      -- show raw HTML in markdown cells
+  preview_apps = false,      -- show local apps such as Gradio inside the preview
+  theme = "auto",            -- "auto" or "nvim" (see Preview colors)
+  theme_colors = {},         -- colors for theme = "nvim"
   markdown = {
     enable = false,          -- show markdown cells as markdown in Neovim
     conceal_prefix = true,   -- hide the "# " at the start of their lines
@@ -144,6 +147,21 @@ Set `browser = false` and a fixed port such as `port = 8899`. On your own comput
 ### HTML in markdown cells
 
 With `preview_html = true`, the preview shows raw HTML in markdown cells and removes scripts and other unsafe parts. Images can then come from anywhere in the project (the folder with `.git`).
+
+### Apps in the preview
+
+With `preview_apps = true`, a cell that shows a local web app, such as a Gradio demo or an IPython `IFrame`, shows it inside the preview in a sandboxed frame. Only addresses on your own computer (`localhost` or `127.0.0.1`) are allowed. Outputs saved in the notebook and exported pages show a link to the app instead. In recent Chrome, Chromium and Brave a running app keeps its state when the page updates; other browsers reload it.
+
+### Preview colors
+
+By default the preview follows the browser's light or dark setting. With `theme = "nvim"`, it takes its colors from your colorscheme and changes with `:colorscheme`.
+
+`theme_colors` sets single colors as `"#rrggbb"`. `bg` is used only when the colorscheme has no background (a transparent one). Other keys, such as `fg`, `accent`, `link` or `code_bg`, always win over the colorscheme. A `dark` or `light` table applies only on that background:
+
+```lua
+theme = "nvim",
+theme_colors = { bg = "#0b0e12", light = { accent = "#005f87" } },
+```
 
 ### Markdown cells in Neovim
 

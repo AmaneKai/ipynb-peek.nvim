@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import base64
+from collections.abc import Mapping
 import html
 from html.parser import HTMLParser
 import json
@@ -31,6 +32,7 @@ except Exception:
     HAS_LATEX2MATHML = False
 
 _TEMPLATE_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "page.html")
+_FRAMES_JS_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "frames.js")
 _SYNC_JS_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "sync.js")
 _BASE64_RE = re.compile(r"^[A-Za-z0-9+/=]+$")
 
@@ -243,6 +245,60 @@ def _is_safe_url(url: str, *, allow_data_image: bool = False) -> bool:
     return True
 
 
+# Output HTML may frame a local app (Gradio, IPython IFrame) on any port but the
+# preview's own; the frame gets a fixed attribute set and its own origin.
+_FRAME_SRC_RE = re.compile(
+    r"^(https?)://(?:127\.0\.0\.1|localhost)(?::(\d{1,5}))?(?:[/?#][^\x00-\x20\x7f\\]*)?$",
+    re.IGNORECASE,
+)
+_FRAME_SIZE_RE = re.compile(r"^(\d{1,4})(px|%)?$")
+_FRAME_SANDBOX = "allow-scripts allow-forms allow-same-origin allow-popups allow-downloads"
+_FRAME_STYLE = "display:block;max-width:100%;border:1px solid var(--border);border-radius:4px"
+
+
+def _local_frame_src(src: str, own_port: int) -> str | None:
+    match = _FRAME_SRC_RE.match(src)
+    if not match:
+        return None
+    default_port = 443 if match.group(1).lower() == "https" else 80
+    port = int(match.group(2)) if match.group(2) else default_port
+    if not 0 < port < 65536 or port == own_port:
+        return None
+    return src
+
+
+def _frame_size(value: str | None, default: str) -> str:
+    match = _FRAME_SIZE_RE.match((value or "").strip().lower())
+    if not match:
+        return default
+    number, pct = int(match.group(1)), match.group(2) == "%"
+    if not 0 < number <= (100 if pct else 2000):
+        return default
+    return f"{number}%" if pct else str(number)
+
+
+def _frame_markup(
+    attrs: list[tuple[str, str | None]], mode: str, own_port: int, key: str
+) -> str:
+    """Rebuild an output iframe from its src and size, or a link to it outside the live page."""
+    values: dict[str, str] = {}
+    for name, value in attrs:
+        values.setdefault(name.lower(), value or "")
+    src = _local_frame_src(values.get("src", ""), own_port)
+    if src is None:
+        return ""
+    url = html.escape(src, quote=True)
+    if mode != "embed":
+        return f'<a href="{url}" target="_blank" rel="noopener noreferrer">{url}</a>'
+    width = _frame_size(values.get("width"), "100%")
+    height = _frame_size(values.get("height"), "500")
+    return (
+        f'<iframe src="{url}" width="{width}" height="{height}" sandbox="{_FRAME_SANDBOX}" '
+        'referrerpolicy="no-referrer" loading="lazy" allow="clipboard-read; clipboard-write" '
+        f'style="{_FRAME_STYLE}" data-frame="{html.escape(key, quote=True)}"></iframe>'
+    )
+
+
 def _namespace_attr(name: str, value: str) -> str:
     if name == "id":
         return _USER_PREFIX + value.strip() if value.strip() else ""
@@ -286,14 +342,26 @@ def _format_safe_attrs(
 
 
 class _AllowlistSanitizer(HTMLParser):
-    def __init__(self) -> None:
+    def __init__(self, frames: str = "", own_port: int = 0, frame_key: str = "") -> None:
         super().__init__(convert_charrefs=False)
         self.out: list[str] = []
         self._drop_stack: list[str] = []
+        self._frames = frames
+        self._own_port = own_port
+        self._frame_key = frame_key
+        self._frame_count = 0
+
+    def _frame(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        if tag == "iframe" and self._frames and not self._drop_stack:
+            # the page keeps a running frame across re-renders by this key
+            key = f"{self._frame_key}-{self._frame_count}"
+            self._frame_count += 1
+            self.out.append(_frame_markup(attrs, self._frames, self._own_port, key))
 
     def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
         t = tag.lower()
         if t in _DROP_CONTENT_TAGS:
+            self._frame(t, attrs)
             self._drop_stack.append(t)
             return
         if self._drop_stack or t not in _ALLOWED_TAGS:
@@ -302,6 +370,7 @@ class _AllowlistSanitizer(HTMLParser):
 
     def handle_startendtag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
         t = tag.lower()
+        self._frame(t, attrs)
         if t in _DROP_CONTENT_TAGS or self._drop_stack or t not in _ALLOWED_TAGS:
             return
         self.handle_starttag(t, attrs)
@@ -373,9 +442,19 @@ class _MarkdownSanitizer(_AllowlistSanitizer):
         return _format_safe_attrs(tag, attrs, markdown=True, asset_token=self._asset_token)
 
 
-def sanitize_html(raw_html: str) -> str:
-    """Sanitize untrusted HTML using an allowlist HTMLParser."""
-    parser = _AllowlistSanitizer()
+def sanitize_html(
+    raw_html: str, *, frames: str = "", own_port: int = 0, frame_key: str = ""
+) -> str:
+    """Sanitize untrusted HTML using an allowlist HTMLParser.
+
+    Iframes are dropped unless frames is "embed" (a sandboxed frame) or "link";
+    either way only http(s) sources on loopback, never on own_port, survive.
+    Embedding needs a known own_port; frame_key names the output the frames
+    come from.
+    """
+    if frames == "embed" and own_port <= 0:
+        frames = "link"
+    parser = _AllowlistSanitizer(frames, own_port, frame_key)
     parser.feed(raw_html)
     parser.close()
     return "".join(parser.out)
@@ -418,10 +497,13 @@ def _anchor(base: int | None, start: int, end: int | None = None) -> str:
     return f' data-l="{first}"' + (f' data-e="{last}"' if last > first else "")
 
 
-def highlight_code(code: str, language: str = "python", first_line: int | None = None) -> str:
+def highlight_code(
+    code: str, language: str = "python", first_line: int | None = None, *, tokens: bool = False
+) -> str:
     """Highlight code with pygments if installed, else escaped <pre><code>.
 
     With `first_line` every rendered line is anchored to its source line.
+    tokens adds the finer classes a theme from the editor colors (_tag_tokens).
     """
     if not HAS_PYGMENTS:
         body = html.escape(code)
@@ -433,11 +515,153 @@ def highlight_code(code: str, language: str = "python", first_line: int | None =
     except Exception:
         lexer = _PygTextLexer()
     highlighted = _pyg_highlight(code, lexer, _PygHtmlFormatter(nowrap=True)).rstrip("\n")
+    if tokens:
+        highlighted = _tag_tokens(highlighted)
     if first_line is not None:
         # pygments drops leading blank lines, so the first rendered line sits lower
         skipped = len(code) - len(code.lstrip("\n"))
         highlighted = _anchor_lines(highlighted, first_line + skipped)
     return f'<pre class="codehilite"><code>{highlighted}</code></pre>'
+
+
+_SPAN_RE = re.compile(r'<span class="([^"]+)">([^<]*)</span>|[^<]+')
+_BRACKET_RUN_RE = re.compile(r"[()\[\]{}]+|[^()\[\]{}]+")
+# keywords pygments lumps under k that treesitter captures apart, by palette key
+_KEYWORD_KEYS = {
+    **dict.fromkeys(("def", "lambda"), "kfn"),
+    "class": "kty",
+    **dict.fromkeys(("return", "yield"), "kre"),
+    **dict.fromkeys(("if", "elif", "else"), "kif"),
+    **dict.fromkeys(("for", "while", "break", "continue"), "klo"),
+    **dict.fromkeys(("try", "except", "finally", "raise"), "kex"),
+    **dict.fromkeys(("async", "await"), "kco"),
+}
+_NAME_CLASSES = ("n", "n no", "n ty")
+_CALLEE_CLASSES = frozenset((*_NAME_CLASSES, "nb", "bp", "nc", "nd", "fm", "n fc", "n ct"))
+# the naming conventions treesitter highlights as @constant and @type
+_CONSTANT_NAME_RE = re.compile(r"[A-Z][A-Z_0-9]*")
+_TYPE_NAME_RE = re.compile(r"[A-Z].*[a-z]")
+
+
+def _tag_tokens(highlighted: str) -> str:
+    """Retag pygments spans where editor colorschemes are finer grained:
+    brackets, calls and constructors, parameters, `.`, None and keyword kinds."""
+    matches = list(_SPAN_RE.finditer(highlighted))
+    if sum(len(m.group(0)) for m in matches) != len(highlighted):
+        return highlighted
+    toks: list[list[str]] = []  # [classes, text], classes "" for bare text
+    for m in matches:
+        if m.group(1) == "p":
+            runs = _BRACKET_RUN_RE.findall(m.group(2))
+            toks += [["p pb" if run[0] in "()[]{}" else "p", run] for run in runs]
+        elif m.group(1):
+            toks.append([m.group(1), m.group(2)])
+        else:
+            toks.append(["", m.group(0)])
+
+    frames: list[str] = []  # per open bracket: "def", "call" or ""
+    seen: list[int] = []  # indexes of the tokens that are not whitespace
+    pending_def = importing = False
+    lambda_depth: int | None = None
+    for i, tok in enumerate(toks):
+        cls, text = tok
+        if "\n" in text:
+            importing = False
+        if not text.strip():
+            continue
+        prev = toks[seen[-1]] if seen else ["", ""]
+        before = toks[seen[-2]][1] if len(seen) > 1 else ""
+        in_params = bool(frames) and frames[-1] == "def" or lambda_depth == len(frames)
+        if cls == "n" and in_params and prev[1] in ("(", ",", "*", "**", "lambda"):
+            tok[0] = "n pa"
+        elif cls == "n" and _CONSTANT_NAME_RE.fullmatch(text):
+            tok[0] = "n no"
+        elif cls == "n" and _TYPE_NAME_RE.match(text):
+            tok[0] = "n ty"
+        elif cls == "o" and text == ".":
+            tok[0] = "p"
+        elif cls == "o" and text.startswith("=") and not text.startswith("=="):
+            if frames and frames[-1] == "call" and prev[0] == "n" and before[-1:] in ("(", ","):
+                prev[0] = "n pa"
+        elif cls == "kc" and text == "None":
+            tok[0] = "kc cb"
+        elif cls == "kn":
+            importing = True
+        elif cls == "k":
+            pending_def = pending_def or text == "def"
+            if text == "lambda":
+                lambda_depth = len(frames)
+            if text == "as" and importing:
+                tok[0] = "k kn"
+            elif text in _KEYWORD_KEYS:
+                tok[0] = f"k {_KEYWORD_KEYS[text]}"
+        elif cls == "fm" and pending_def and text in ("__init__", "__new__"):
+            tok[0] = "fm ct"
+        elif cls == "p" and text == ":" and lambda_depth == len(frames):
+            lambda_depth = None
+        elif cls == "p pb":
+            for j, char in enumerate(text):
+                if char in "([{":
+                    if j == 0 and toks[i - 1] is prev and prev[0] in _NAME_CLASSES and char == "(":
+                        prev[0] = "n ct" if prev[1][:1].isupper() else "n fc"
+                    if j:
+                        callee = text[j - 1] in ")]"
+                    else:
+                        callee = toks[i - 1] is prev and (
+                            prev[0] in _CALLEE_CLASSES or prev[1][-1:] in ")]"
+                        )
+                    if char == "(":
+                        frames.append("def" if pending_def else "call" if callee else "")
+                    else:
+                        frames.append("")
+                    pending_def = False
+                elif frames:
+                    frames.pop()
+        seen.append(i)
+    return "".join(f'<span class="{cls}">{text}</span>' if cls else text for cls, text in toks)
+
+
+# palette key -> pygments classes it colors, and the key it falls back to
+_TOKEN_CLASSES: tuple[tuple[str, str, str | None], ...] = (
+    ("k", "k kd kr kp", None),
+    ("kn", "kn", "k"),
+    ("ow", "ow", "k"),
+    ("kc", "kc", None),
+    ("kt", "kt", None),
+    ("s", "s s1 s2 sa sb sc dl sh sx ss", None),
+    ("sd", "sd", "s"),
+    ("sr", "sr", "s"),
+    ("se", "se", None),
+    ("si", "si", None),
+    ("c", "c c1 cm ch cs cp cpf", None),
+    ("m", "m mi mh mo mb il", None),
+    ("mf", "mf", "m"),
+    ("nf", "nf fm", None),
+    ("nc", "nc", "nf"),
+    ("nb", "nb", None),
+    ("bp", "bp", "nb"),
+    ("ne", "ne", None),
+    ("nn", "nn", None),
+    ("nd", "nd", None),
+    ("vm", "vm", None),
+    ("n", "n", None),
+    ("fc", "fc", None),
+    ("o", "o", None),
+    ("p", "p", None),
+    ("pb", "pb", "p"),
+    ("pa", "pa", "n"),
+    ("ct", "ct", "fc"),
+    ("cb", "cb", "kc"),
+    ("kfn", "kfn", "k"),
+    ("kty", "kty", "k"),
+    ("kre", "kre", "k"),
+    ("kif", "kif", "k"),
+    ("klo", "klo", "k"),
+    ("kex", "kex", "k"),
+    ("kco", "kco", "k"),
+    ("no", "no", "n"),
+    ("ty", "ty", "n"),
+)
 
 
 def pygments_css() -> str:
@@ -459,6 +683,92 @@ def pygments_css() -> str:
         ".codehilite .nf,.codehilite .nc{color:#d2a8ff}"
         ".codehilite .nb,.codehilite .bp{color:#ffa657}}"
     )
+
+
+_HEX_COLOR_RE = re.compile(r"^#[0-9a-fA-F]{6}$")
+_THEME_BASE: dict[str, dict[str, str]] = {
+    "light": {
+        "bg": "#ffffff", "fg": "#1f2328", "surface": "#f6f8fa", "accent": "#0969da",
+        "ok": "#1a7f37", "warn": "#9a6700", "err": "#cf222e",
+    },
+    "dark": {
+        "bg": "#0d1117", "fg": "#e6edf3", "surface": "#161b22", "accent": "#58a6ff",
+        "ok": "#3fb950", "warn": "#d29922", "err": "#f85149",
+    },
+}
+# page variable -> palette key and the value used when the palette lacks it
+_THEME_DERIVED: tuple[tuple[str, str, str], ...] = (
+    ("code-bg", "code_bg", "var(--surface)"),
+    ("border", "border", "color-mix(in srgb,var(--fg) 18%,var(--bg))"),
+    ("muted", "muted", "color-mix(in srgb,var(--fg) 62%,var(--bg))"),
+    ("link", "link", "var(--accent)"),
+    ("active-bd", "active", "var(--accent)"),
+    ("stale-bd", "stale", "var(--warn)"),
+    ("stale-bg", "stale_bg", "color-mix(in srgb,var(--stale-bd) 14%,var(--bg))"),
+)
+_HEADINGS = ("h1", "h2", "h3", "h4", "h5", "h6")
+
+
+def _token_css(colors: dict[str, str], italic: set[str], bold: set[str]) -> str:
+    # a class the palette leaves out looks like its parent
+    looks: dict[str, tuple[str, bool, bool]] = {}
+    rules: list[str] = []
+
+    def rule(selector: str, look: tuple[str, bool, bool]) -> None:
+        color, is_italic, is_bold = look
+        rules.append(
+            f"{selector}{{color:{color};font-style:{'italic' if is_italic else 'normal'};"
+            f"font-weight:{700 if is_bold else 'inherit'}}}"
+        )
+
+    for key, classes, parent in _TOKEN_CLASSES:
+        if key in colors or parent is None:
+            looks[key] = (colors.get(key, "inherit"), key in italic, key in bold)
+        else:
+            looks[key] = looks[parent]
+        rule(",".join(f".codehilite .{cls}" for cls in classes.split()), looks[key])
+    # a constructor def keeps the function color when nothing sets a constructor one
+    if "ct" not in colors:
+        rule(".codehilite .fm.ct", looks["nf"])
+    return "".join(rules)
+
+
+def theme_css(theme: Any) -> str:
+    """CSS for an editor palette: {"mode": "dark" | "light",
+    "colors": {key: "#rrggbb"}, "italic": [keys], "bold": [keys]}.
+
+    Returns "" (the page's own light/dark scheme) for anything else.
+    Only #rrggbb values pass, so a palette cannot inject CSS.
+    """
+    if not isinstance(theme, dict) or theme.get("mode") not in _THEME_BASE:
+        return ""
+    mode = theme["mode"]
+    raw = theme.get("colors")
+    colors = {
+        key: value.lower()
+        for key, value in (raw.items() if isinstance(raw, dict) else ())
+        if isinstance(key, str) and isinstance(value, str) and _HEX_COLOR_RE.match(value)
+    }
+
+    def keys(field: str) -> set[str]:
+        val = theme.get(field)
+        return {k for k in val if isinstance(k, str)} if isinstance(val, list) else set()
+
+    decls = [f"color-scheme:{mode}"]
+    decls += [f"--{name}:{colors.get(name, base)}" for name, base in _THEME_BASE[mode].items()]
+    decls += [f"--{name}:{colors.get(key, default)}" for name, key, default in _THEME_DERIVED]
+    decls.append("scrollbar-color:var(--border) var(--bg)")
+    rules = [":root{" + ";".join(decls) + "}", "a{color:var(--link)}"]
+    rules.append("table,th,td{border-color:var(--border)}")
+    rules += [f"{key}{{color:{colors[key]}}}" for key in _HEADINGS if key in colors]
+    if "raw" in colors:
+        rules.append(f"p code,li code,td code{{color:{colors['raw']}}}")
+    return "".join(rules) + _token_css(colors, keys("italic"), keys("bold"))
+
+
+def theme_style(css: str) -> str:
+    # sits in main#notebook, so the page's full re-render repaints it
+    return f"<style>{css}</style>" if css else ""
 
 
 def render_math(tex: str, display: bool = False) -> str:
@@ -991,7 +1301,15 @@ def _render_image_link(mime: str, raw_b64: str, alt: str) -> str:
     )
 
 
-def _render_rich_data(data: dict[str, Any], token: str, *, export: bool) -> str:
+def _render_rich_data(
+    data: dict[str, Any],
+    token: str,
+    *,
+    export: bool,
+    frames: str = "",
+    own_port: int = 0,
+    frame_key: str = "",
+) -> str:
     if "image/png" in data:
         return _render_image_link("image/png", _join_text(data["image/png"]), "plot")
     if "image/jpeg" in data:
@@ -1000,7 +1318,10 @@ def _render_rich_data(data: dict[str, Any], token: str, *, export: bool) -> str:
         b64 = base64.b64encode(_join_text(data["image/svg+xml"]).encode("utf-8")).decode("ascii")
         return _render_image_link("image/svg+xml", b64, "svg")
     if "text/html" in data:
-        safe = _wrap_tables(sanitize_html(_join_text(data["text/html"])))
+        raw = _join_text(data["text/html"])
+        safe = _wrap_tables(
+            sanitize_html(raw, frames=frames, own_port=own_port, frame_key=frame_key)
+        )
         return f'<div class="output rich-html">{safe}</div>'
     if "text/markdown" in data:
         md_html = render_markdown(_join_text(data["text/markdown"]), token, export=export)
@@ -1015,7 +1336,14 @@ def _render_rich_data(data: dict[str, Any], token: str, *, export: bool) -> str:
 
 
 def render_output(
-    output: dict[str, Any], own_index: int, token: str = "", *, export: bool = False
+    output: dict[str, Any],
+    own_index: int,
+    token: str = "",
+    *,
+    export: bool = False,
+    frames: str = "",
+    own_port: int = 0,
+    frame_key: str = "",
 ) -> str:
     if not isinstance(output, dict):
         return ""
@@ -1032,7 +1360,11 @@ def render_output(
         return render_traceback(raw, own_index=own_index)
     if otype in ("execute_result", "display_data"):
         data = output.get("data")
-        return _render_rich_data(data, token, export=export) if isinstance(data, dict) else ""
+        if not isinstance(data, dict):
+            return ""
+        return _render_rich_data(
+            data, token, export=export, frames=frames, own_port=own_port, frame_key=frame_key
+        )
     return ""
 
 
@@ -1077,8 +1409,15 @@ def render_cell_html(
     active: bool = False,
     export: bool = False,
     raw_html: bool = False,
+    own_port: int = 0,
+    app_outputs: Mapping[int, int] | None = None,
+    tokens: bool = False,
     line_sync: bool = False,
 ) -> str:
+    """Render one cell. app_outputs (preview_apps) maps id() of the outputs the
+    running kernel made to a stable key: local app frames in those embed on the
+    live page, and other outputs and exports link to them.
+    """
     idx = int(cell.get("index", 0))
     cell_type = str(cell.get("cell_type", "code"))
     source = _join_text(cell.get("source", ""))
@@ -1103,24 +1442,42 @@ def render_cell_html(
         return f'<section id="cell-{idx}" class="{cls_str}" data-index="{idx}">{body}</section>'
 
     outputs = cell.get("outputs") if isinstance(cell.get("outputs"), list) else []
-    rendered_outputs = [
-        rendered
-        for out in outputs
-        if (rendered := render_output(out, own_index=idx, token=token, export=export))
-    ]
+    rendered_outputs = []
+    for out in outputs:
+        frames, key = "", ""
+        if app_outputs is not None:
+            live = None if export else app_outputs.get(id(out))
+            frames, key = ("link", "") if live is None else ("embed", str(live))
+        rendered = render_output(
+            out,
+            own_index=idx,
+            token=token,
+            export=export,
+            frames=frames,
+            own_port=own_port,
+            frame_key=key,
+        )
+        if rendered:
+            rendered_outputs.append(rendered)
     if report and not rendered_outputs:
         return ""
 
     parts: list[str] = []
     if not report:
         parts.append(_render_code_header(idx, cell, stale_info, export=export))
-        code_html = highlight_code(source, "python", 1 if anchors else None)
+        code_html = highlight_code(source, "python", 1 if anchors else None, tokens=tokens)
         parts.append(f'<div class="cell-input">{code_html}</div>')
     if rendered_outputs:
         parts.append(f'<div class="cell-outputs">{"".join(rendered_outputs)}</div>')
 
     inner = "".join(parts)
     return f'<section id="cell-{idx}" class="{cls_str}" data-index="{idx}">{inner}</section>'
+
+
+def _frames_script() -> str:
+    """Keeps local app frames running while the live page re-renders around them."""
+    with open(_FRAMES_JS_PATH, "r", encoding="utf-8") as fh:
+        return f"<script>{fh.read()}</script>"
 
 
 def render_document(
@@ -1134,11 +1491,15 @@ def render_document(
     active_index: int | None = None,
     nonce: str = "",
     raw_html: bool = False,
+    own_port: int = 0,
+    app_outputs: Mapping[int, int] | None = None,
+    theme: str = "",
     line_sync: bool = False,
 ) -> str:
     """Render full standalone HTML document from page.html template.
 
     A nonce marks the live inline scripts for the page's Content-Security-Policy.
+    theme is CSS from theme_css(); exports keep it.
     With line_sync the live page also gets sync.js and line anchors.
     """
     with open(_TEMPLATE_PATH, "r", encoding="utf-8") as fh:
@@ -1157,6 +1518,9 @@ def render_document(
             active=(active_index == idx),
             export=export,
             raw_html=raw_html,
+            own_port=own_port,
+            app_outputs=app_outputs,
+            tokens=bool(theme),
             line_sync=line_sync,
         )
         if frag:
@@ -1167,8 +1531,9 @@ def render_document(
         doc = re.sub(r"<!--LIVE_SCRIPT-->.*?<!--/LIVE_SCRIPT-->\s*", "", doc, flags=re.DOTALL)
     else:
         qtok = urllib.parse.quote(token, safe="")
+        frames_js = _frames_script() if app_outputs is not None else ""
         doc = template.replace("<!--LIVE_BAR-->", "").replace("<!--/LIVE_BAR-->", "")
-        doc = doc.replace("<!--LIVE_SCRIPT-->", "").replace("<!--/LIVE_SCRIPT-->", "")
+        doc = doc.replace("<!--LIVE_SCRIPT-->", "").replace("<!--/LIVE_SCRIPT-->", frames_js)
         doc = doc.replace("{{TOKEN_URL}}", qtok)
         doc = doc.replace("{{TOKEN_JSON}}", json.dumps(token))
         sync_js = ""
@@ -1181,5 +1546,5 @@ def render_document(
 
     doc = doc.replace("{{TITLE}}", html.escape(title))
     doc = doc.replace("{{PYGMENTS_CSS}}", pygments_css())
-    doc = doc.replace("{{CELLS}}", "\n".join(cell_fragments))
+    doc = doc.replace("{{CELLS}}", theme_style(theme) + "\n".join(cell_fragments))
     return doc

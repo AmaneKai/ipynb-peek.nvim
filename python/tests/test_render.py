@@ -49,6 +49,24 @@ class TestRenderHelpers(unittest.TestCase):
         self.assertIn('src="data:image/png;base64,AAAA"', clean)
         self.assertIn("<table>", clean)
 
+    def test_output_iframes_embed_only_local_apps(self):
+        raw = (
+            '<iframe src="http://127.0.0.1:7860/" width="100%" height="500"></iframe>'
+            '<iframe src="http://127.0.0.1:8888/"></iframe>'
+            '<iframe src="https://evil.test/" />'
+        )
+        self.assertNotIn("7860", render.sanitize_html(raw))
+        embedded = render.sanitize_html(raw, frames="embed", own_port=8888, frame_key="3")
+        self.assertEqual(embedded.count("<iframe"), 1)
+        self.assertIn('<iframe src="http://127.0.0.1:7860/" width="100%" height="500"', embedded)
+        self.assertIn('sandbox="allow-scripts', embedded)
+        self.assertIn('data-frame="3-0"', embedded)
+        self.assertNotIn("8888", embedded)
+        self.assertNotIn("evil", embedded)
+        linked = render.sanitize_html(raw, frames="link", own_port=8888)
+        self.assertNotIn("<iframe", linked)
+        self.assertIn('<a href="http://127.0.0.1:7860/" target="_blank"', linked)
+
     def test_image_base64_xss_blocked(self):
         payload = 'AAAA" onload="alert(1)"><script>evil()</script>'
         out = render.render_output(
@@ -187,6 +205,23 @@ class TestRenderHelpers(unittest.TestCase):
         self.assertNotIn('class="cell-input"', report_html)
         self.assertIn("hello", report_html)
         self.assertIn("<h1>Report</h1>", report_html)
+
+    @unittest.skipUnless(render.HAS_PYGMENTS, "needs pygments")
+    def test_theme_paints_page_and_tags_tokens(self):
+        colors = {"bg": "#1E2127", "k": "#c678dd", "fg": "red;}a{"}
+        css = render.theme_css({"mode": "dark", "colors": colors, "bold": ["k"]})
+        self.assertIn("color-scheme:dark;--bg:#1e2127;--fg:#e6edf3", css)
+        self.assertIn(".codehilite .kfn{color:#c678dd;font-style:normal;font-weight:700}", css)
+        self.assertNotIn("red", css)
+        self.assertEqual(render.theme_css({"mode": "sepia"}), "")
+
+        source = "class Point:\n    def __init__(self, x=MAX):\n        run(Point(x))"
+        cells = [{"cell_type": "code", "source": source}]
+        self.assertNotIn('class="n fc"', render.render_document(cells))
+        themed = render.render_document(cells, theme=css)
+        self.assertIn(f"<main id=\"notebook\"><style>{css}</style>", themed)
+        for tag in ("k kty", "fm ct", "n pa", "n no", "n fc", "n ct"):
+            self.assertIn(f'<span class="{tag}">', themed)
 
     def test_page_html_script_under_2kb(self):
         page_path = os.path.join(
