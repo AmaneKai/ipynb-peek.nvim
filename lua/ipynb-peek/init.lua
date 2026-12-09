@@ -93,6 +93,12 @@ M.config = {
     --- Rows an output block takes at most; one "... N more lines" row stands
     --- for the rest, which opens in full with :IpynbPeekOutputOpen.
     max_lines = 12,
+    --- "inline" draws PNG images in the block in kitty or ghostty (tmux too),
+    --- through snacks.nvim; elsewhere they keep the "placeholder" line.
+    images = "placeholder",
+    --- Rows an inline image takes at most; image rows do not count toward
+    --- max_lines.
+    image_lines = 20,
     --- Drawn before every row of a block.
     gutter = "│ ",
     --- false, or function(width, info) giving a row drawn above each block:

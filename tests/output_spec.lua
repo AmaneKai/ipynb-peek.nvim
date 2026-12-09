@@ -167,3 +167,56 @@ describe("output blocks in notebook buffers", function()
     output.setup({ gutter = "│ ", gap = 0, header = false })
   end)
 end)
+
+describe("inline images in notebook buffers", function()
+  local image = require("ipynb-peek.image")
+  local real_backend = image.backend
+  -- 640x480 PNG header
+  local BIG = vim.base64.encode("\137PNG\r\n\26\n\0\0\0\13IHDR\0\0\2\128\0\0\1\224\8\2\0\0\0\0")
+  local calls
+
+  local function png(data)
+    return { output_type = "display_data", metadata = {}, data = { ["image/png"] = data, ["text/plain"] = "<Figure>" } }
+  end
+
+  before_each(function()
+    calls = {}
+    image.backend = function()
+      return {
+        cell_size = function()
+          return 10, 20
+        end,
+        transmit = function(id, path, cols, rows)
+          calls[#calls + 1] = { id, path, cols, rows }
+        end,
+        delete = function() end,
+      }
+    end
+    output.setup({ enable = true, max_lines = 12, images = "inline", image_lines = 10 }, "x")
+  end)
+
+  after_each(function()
+    image.backend = real_backend
+    output.setup({ enable = false, images = "placeholder" })
+    vim.cmd("silent! %bwipeout!")
+  end)
+
+  it("draws a PNG as placeholder cells between the text outputs and sends it once", function()
+    local bufnr = open_notebook({ code_cell("c0", { "x" }, { stream("before\n"), png(BIG), stream("after\n") }) })
+    local rows = blocks(bufnr)[1]
+    assert.are.equal(12, #rows)
+    assert.are.same({ "│ before", "│ after" }, { rows[1], rows[12] })
+    -- 640x480 in 10x20 cells, 10 rows at most: 27x10
+    assert.are.equal(1, #calls)
+    assert.are.same({ 27, 10 }, { calls[1][3], calls[1][4] })
+    assert.are.equal("\137PNG", vim.fn.readblob(calls[1][2]):sub(1, 4))
+  end)
+
+  it("keeps the placeholder line without a backend", function()
+    image.backend = function()
+      return nil
+    end
+    local bufnr = open_notebook({ code_cell("c0", { "x" }, { png(BIG) }) })
+    assert.are.same({ "│ [image/png 640x480: open the preview]" }, blocks(bufnr)[1])
+  end)
+end)
