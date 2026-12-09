@@ -252,45 +252,311 @@ function M.to_lines(nb)
   return lines, state
 end
 
-local function find_exact_unused(prev_cells, used_prev, cell_type, source)
-  for j, prev in ipairs(prev_cells) do
-    if not used_prev[j] and prev.cell_type == cell_type and prev.source == source then
-      return j, prev
+local function find_exact_unused(prev_cells, used_prev, cell_type, source, first, last, alt)
+  for j = first, last do
+    local prev = prev_cells[j]
+    if not used_prev[j] and prev.cell_type == cell_type and (prev.source == source or (alt ~= nil and prev.source == alt)) then
+      return j
     end
   end
-  return nil, nil
 end
 
-local function reconcile_cells(parsed, sources, prev_cells)
-  local matched, used_prev = {}, {}
+--- Share of the longer text kept as a common prefix and suffix, from 0 to 1.
+local function similarity(a, b)
+  local len = math.max(#a, #b)
+  if len == 0 then
+    return 1
+  end
+  local short = math.min(#a, #b)
+  local head = 0
+  while head < short and a:byte(head + 1) == b:byte(head + 1) do
+    head = head + 1
+  end
+  local tail = 0
+  while tail < short - head and a:byte(#a - tail) == b:byte(#b - tail) do
+    tail = tail + 1
+  end
+  return (head + tail) / len
+end
 
-  for i, cell in ipairs(parsed) do
-    local prev = prev_cells[i]
-    if prev and prev.cell_type == cell.cell_type and prev.source == sources[i] then
-      matched[i] = prev
-      used_prev[i] = true
+--- The unused entry among `candidates` whose source shares the most text with
+--- `source`, at least half of it.
+local function most_similar(prev_cells, used_prev, candidates, cell_type, source)
+  local best, best_score
+  for _, j in ipairs(candidates) do
+    local prev = prev_cells[j]
+    if not used_prev[j] and prev.cell_type == cell_type and type(prev.source) == "string" then
+      local score = similarity(prev.source, source)
+      if score >= 0.5 and (not best or score > best_score) then
+        best, best_score = j, score
+      end
+    end
+  end
+  return best
+end
+
+--- Only the first `positional` entries of `prev_cells` can match by position.
+local function reconcile_cells(parsed, sources, prev_cells, positional)
+  local matched, used_prev, anchor, at = {}, {}, {}, {}
+  -- A blank row closing the buffer may be the separator of a cell moved there
+  -- with it, so the last cell also matches without it.
+  local alt = {}
+  alt[#parsed] = #parsed > 0 and sources[#parsed]:match("^(.*)\n$") or nil
+
+  local function same_text(prev, i)
+    return prev.source == sources[i] or (alt[i] ~= nil and prev.source == alt[i])
+  end
+
+  --- Range of stored entries between the exact matches around buffer cell i.
+  local function between_anchors(i)
+    local lo, hi = i - 1, i + 1
+    while lo > 0 and not anchor[lo] do
+      lo = lo - 1
+    end
+    while hi <= #parsed and not anchor[hi] do
+      hi = hi + 1
+    end
+    local last = math.min(hi <= #parsed and anchor[hi] - 1 or positional, positional)
+    return lo > 0 and anchor[lo] + 1 or 1, last
+  end
+
+  local by_text
+
+  --- With the cell count unchanged, the stored entry between the one the cell
+  --- above buffer cell i matches and the one whose text the cell below holds,
+  --- whatever i's text, so a cell emptied above an empty one does not take
+  --- that one's entry.
+  local function between_neighbors(i)
+    local k, below = anchor[i - 1], parsed[i + 1]
+    if #parsed ~= positional or not k or not below or k + 2 > positional or used_prev[k + 1] then
+      return nil
+    end
+    local own, next_prev = prev_cells[k + 1], prev_cells[k + 2]
+    if own.cell_type ~= parsed[i].cell_type or next_prev.cell_type ~= below.cell_type then
+      return nil
+    end
+    -- A cell swapped with this one still holds that entry's text.
+    if not by_text then
+      by_text = {}
+      for x, source in ipairs(sources) do
+        for _, text in ipairs({ source, alt[x] }) do
+          by_text[text] = by_text[text] or {}
+          table.insert(by_text[text], x)
+        end
+      end
+    end
+    for _, x in ipairs(own.source and by_text[own.source] or {}) do
+      if x ~= i and not matched[x] and parsed[x].cell_type == own.cell_type then
+        return nil
+      end
+    end
+    if not matched[i + 1] and not used_prev[k + 2] and same_text(next_prev, i + 1) then
+      return k + 1
     end
   end
 
+  local copies = {}
+  for j = 1, positional do
+    local source = prev_cells[j].source
+    if source ~= nil then
+      copies[source] = (copies[source] or 0) + 1
+    end
+  end
+
+  -- A text stored more than once matches by position only by chance after a
+  -- cell was added or removed above it, so then those cells go by order below.
+  local same_count = #parsed == positional
+  for i, cell in ipairs(parsed) do
+    local prev = i <= positional and prev_cells[i] or nil
+    if
+      prev
+      and prev.cell_type == cell.cell_type
+      and same_text(prev, i)
+      and (same_count or copies[prev.source] == 1)
+    then
+      matched[i] = prev
+      used_prev[i] = true
+      anchor[i] = i
+      at[i] = i
+    end
+  end
+
+  -- Of several stored cells with this text, the one between the exact matches
+  -- around it, so a delete or edit of one of two identical cells leaves the
+  -- other its own entry.
   for i, cell in ipairs(parsed) do
     if not matched[i] then
-      local j, prev = find_exact_unused(prev_cells, used_prev, cell.cell_type, sources[i])
-      if prev then
-        matched[i] = prev
+      local first, last = between_anchors(i)
+      local j = between_neighbors(i)
+        or find_exact_unused(prev_cells, used_prev, cell.cell_type, sources[i], first, last, alt[i])
+        or find_exact_unused(prev_cells, used_prev, cell.cell_type, sources[i], 1, #prev_cells, alt[i])
+      if j then
+        matched[i] = prev_cells[j]
         used_prev[j] = true
+        anchor[i] = j
+        at[i] = j
       end
     end
   end
 
+  -- Cells with the same text keep the order of their stored entries, so a
+  -- moved cell's copy lined up by position does not swap with it.
+  local groups = {}
   for i, cell in ipairs(parsed) do
-    local prev = prev_cells[i]
-    if not matched[i] and prev and not used_prev[i] and prev.cell_type == cell.cell_type then
-      matched[i] = prev
-      used_prev[i] = true
+    local j = anchor[i]
+    local source = j and j <= positional and prev_cells[j].source
+    if source and copies[source] > 1 then
+      groups[cell.cell_type] = groups[cell.cell_type] or {}
+      local group = groups[cell.cell_type][source] or { cells = {}, entries = {} }
+      groups[cell.cell_type][source] = group
+      table.insert(group.cells, i)
+      table.insert(group.entries, j)
+    end
+  end
+  for _, by_source in pairs(groups) do
+    for _, group in pairs(by_source) do
+      table.sort(group.entries)
+      for n, i in ipairs(group.cells) do
+        local j = group.entries[n]
+        matched[i], anchor[i], at[i] = prev_cells[j], j, j
+      end
     end
   end
 
-  return matched
+  -- An edited cell goes by its text among the stored cells between the exact
+  -- matches around it, and the cells a report dropped from its position. By
+  -- position alone, a cell inserted above an edited one takes that cell's entry,
+  -- and a cell undo brings back no longer matches its stored source exactly.
+  for i, cell in ipairs(parsed) do
+    if not matched[i] then
+      local candidates = {}
+      local first, last = between_anchors(i)
+      for j = first, last do
+        candidates[#candidates + 1] = j
+      end
+      for j = positional + 1, #prev_cells do
+        if prev_cells[j].dropped_at == i then
+          candidates[#candidates + 1] = j
+        end
+      end
+      local j = most_similar(prev_cells, used_prev, candidates, cell.cell_type, sources[i])
+      if j then
+        matched[i] = prev_cells[j]
+        used_prev[j] = true
+        at[i] = j
+      end
+    end
+  end
+
+  if #parsed == positional then
+    for i, cell in ipairs(parsed) do
+      local prev = prev_cells[i]
+      if not matched[i] and not used_prev[i] and prev.cell_type == cell.cell_type then
+        matched[i] = prev
+        used_prev[i] = true
+        at[i] = i
+      end
+    end
+  end
+
+  -- The cells left between two matched ones take the unused stored entries
+  -- between those in order when there are as many of each. With a different
+  -- number, one of those entries may be a deleted cell's, so they get new ones.
+  local lo, waiting = 0, {}
+  for i = 1, #parsed + 1 do
+    local hi = i > #parsed and positional + 1 or at[i]
+    if hi and hi <= positional + 1 then
+      local free = {}
+      for j = lo + 1, #waiting > 0 and hi - 1 or lo do
+        if not used_prev[j] then
+          free[#free + 1] = j
+          if #free > #waiting then
+            break
+          end
+        end
+      end
+      if #free == #waiting then
+        for n, w in ipairs(waiting) do
+          local prev = prev_cells[free[n]]
+          if prev.cell_type == parsed[w].cell_type then
+            matched[w] = prev
+            used_prev[free[n]] = true
+          end
+        end
+      end
+      lo, waiting = hi, {}
+    elseif not matched[i] then
+      waiting[#waiting + 1] = i
+    end
+  end
+
+  return matched, used_prev
+end
+
+local function table_entries(list)
+  local out = {}
+  for _, item in ipairs(type(list) == "table" and list or {}) do
+    if type(item) == "table" then
+      out[#out + 1] = item
+    end
+  end
+  return out
+end
+
+--- Matches the buffer's cells against the stored ones. `detached` cells (dropped
+--- from the buffer since the last save) come back on an exact match, e.g. when a
+--- cut cell is pasted elsewhere, or at the position they were dropped from with
+--- similar text, e.g. after an undo. When the last cell's stored text lacks
+--- only the blank row closing the buffer, its entry in `sources` drops it too.
+local function match_stored(state, parsed, sources)
+  local kept = table_entries(state.cells)
+  local pool = vim.list_extend(vim.list_extend({}, kept), table_entries(state.detached))
+  local matched, used = reconcile_cells(parsed, sources, pool, #kept)
+  local last = matched[#parsed]
+  if last and type(last.source) == "string" and last.source .. "\n" == sources[#parsed] then
+    sources[#parsed] = last.source
+  end
+  return matched, used, pool, kept
+end
+
+--- For each parsed cell, the entry of `stored` a save takes its outputs and id
+--- from. `stored` is the notebook state or a mirror of it: `cells` and
+--- `detached` lists whose entries carry cell_type, source and dropped_at.
+function M.match_cells(stored, parsed, sources)
+  return (match_stored(stored, parsed, sources))
+end
+
+--- Rebuilds the stored cell list in buffer order, one entry per buffer cell, so
+--- an output report for buffer position i lands on the entry that cell saves
+--- with. `create` makes the entry of a cell nothing matches. The third result
+--- is false when the list already matched the buffer.
+function M.align_cells(state, parsed, sources, create)
+  local matched, used, pool, kept = match_stored(state, parsed, sources)
+  local aligned, moved = {}, #parsed ~= #kept
+  for i, cell in ipairs(parsed) do
+    local entry = matched[i] or create(cell)
+    moved = moved or entry ~= kept[i] or entry.source ~= sources[i]
+    entry.source = sources[i]
+    entry.dropped_at = nil
+    aligned[i] = entry
+  end
+  local detached = {}
+  for j, prev in ipairs(pool) do
+    if not used[j] then
+      prev.dropped_at = j <= #kept and j or prev.dropped_at
+      detached[#detached + 1] = prev
+    end
+  end
+  return aligned, detached, moved
+end
+
+local function blank_entry(cell)
+  local entry = { cell_type = cell.cell_type, metadata = vim.empty_dict() }
+  if cell.cell_type == "code" then
+    entry.execution_count = vim.NIL
+    entry.outputs = {}
+  end
+  return entry
 end
 
 local function build_nb_cell(cell, source, prev, used_ids)
@@ -339,7 +605,6 @@ end
 
 function M.from_lines(lines, prev_state)
   prev_state = type(prev_state) == "table" and prev_state or {}
-  local prev_cells = type(prev_state.cells) == "table" and prev_state.cells or {}
   local parsed = cells.parse_lines(lines)
 
   local sources = {}
@@ -347,7 +612,7 @@ function M.from_lines(lines, prev_state)
     sources[i] = cells.display_source_from_lines(lines, cell)
   end
 
-  local matched = reconcile_cells(parsed, sources, prev_cells)
+  local matched = match_stored(prev_state, parsed, sources)
   local used_ids = {}
   local nb_cells = {}
   for i, cell in ipairs(parsed) do
@@ -458,37 +723,41 @@ function M.update_cell_outputs(bufnr, index, execution_count, outputs)
   if type(index) ~= "number" or index < 0 then
     return
   end
-  local state = vim.b[bufnr].ipynb_state
-  if type(state) ~= "table" then
-    state = { nbformat = 4, nbformat_minor = 5, metadata = vim.empty_dict(), cells = {} }
-  end
-  state.cells = type(state.cells) == "table" and state.cells or {}
-
   local parsed, lines = cells.snapshot(bufnr)
   local pos = index + 1
-  local cell = parsed[pos]
-  local prev = state.cells[pos]
+  -- A report can arrive after its cell was deleted or turned into markdown.
+  if not parsed[pos] or parsed[pos].cell_type ~= "code" then
+    return
+  end
+  local state = vim.b[bufnr].ipynb_state
+  if type(state) ~= "table" then
+    state = { nbformat = 4, nbformat_minor = 5, metadata = vim.empty_dict() }
+  end
+
+  local sources = {}
+  for i, cell in ipairs(parsed) do
+    sources[i] = cells.display_source_from_lines(lines, cell)
+  end
+  local aligned, detached, moved = M.align_cells(state, parsed, sources, blank_entry)
+  local entry = aligned[pos]
   local new_ec = execution_count ~= nil and execution_count or vim.NIL
   local new_outputs = normalize_outputs(outputs)
   for _, output in ipairs(new_outputs) do
     split_output_lines(output)
   end
 
-  local changed = prev == nil
-    or prev.execution_count ~= new_ec
-    or not vim.deep_equal(prev.outputs or {}, new_outputs)
-
-  local entry = prev
-    or { cell_type = cell and cell.cell_type or "code", metadata = vim.empty_dict() }
-  entry.cell_type = cell and cell.cell_type or entry.cell_type or "code"
-  if cell then
-    entry.source = cells.display_source_from_lines(lines, cell)
+  local prev_ec = entry.execution_count == nil and vim.NIL or entry.execution_count
+  local changed = prev_ec ~= new_ec or not vim.deep_equal(entry.outputs or {}, new_outputs)
+  -- Writing b:ipynb_state copies the whole notebook.
+  if not changed and not moved then
+    return
   end
   entry.execution_count = new_ec
   entry.outputs = new_outputs
-  state.cells[pos] = entry
+  state.cells = aligned
+  state.detached = #detached > 0 and detached or nil
   vim.b[bufnr].ipynb_state = state
-  if changed then
+  if changed and not vim.bo[bufnr].modified then
     vim.bo[bufnr].modified = true
   end
 end
