@@ -32,6 +32,8 @@ M.config = {
   line_sync = "off",
   sync_debounce_ms = 150,
   startup_timeout_ms = 10000,
+  --- Run commands with no session running start one without a preview, then run.
+  start_on_run = false,
   inline_status = true,
   --- "auto": the page follows the browser's light/dark setting; "nvim": it takes
   --- its colors from the colorscheme and follows :colorscheme changes.
@@ -60,6 +62,7 @@ M.config = {
   port = nil,
   keymaps = {
     open = "<leader>jo",
+    start = false,
     close = "<leader>jc",
     run_cell = "<leader>jr",
     run_cell_advance = "<leader>jn",
@@ -122,7 +125,9 @@ local function is_session_buf_live(bufnr)
   return session.is_active() and session.bufnr == bufnr and vim.api.nvim_buf_is_valid(bufnr)
 end
 
-local function schedule_render(bufnr, delay)
+--- `after` runs right after the render request goes out, so requests it sends
+--- reach the server behind it.
+local function schedule_render(bufnr, delay, after)
   client.debounce("render", delay == nil and M.config.debounce_ms or delay, function()
     if not is_session_buf_live(bufnr) then
       return
@@ -135,6 +140,9 @@ local function schedule_render(bufnr, delay)
         vim.notify("[ipynb-peek] render error: " .. tostring(decoded.error), vim.log.levels.ERROR)
       end
     end)
+    if after then
+      after()
+    end
   end)
 end
 
@@ -204,12 +212,15 @@ end
 
 local function require_server_ready()
   if session.state == "idle" then
-    vim.notify("[ipynb-peek] no notebook preview is open", vim.log.levels.WARN)
+    vim.notify(
+      "[ipynb-peek] no notebook session is running - :IpynbPeekStart or :IpynbPeekOpen first",
+      vim.log.levels.WARN
+    )
     return false
   end
   if session.bufnr ~= vim.api.nvim_get_current_buf() then
     vim.notify(
-      "[ipynb-peek] this command belongs to the notebook with the active preview",
+      "[ipynb-peek] this command belongs to the notebook with the running session",
       vim.log.levels.WARN
     )
     return false
@@ -218,6 +229,36 @@ local function require_server_ready()
     vim.notify("[ipynb-peek] server not ready", vim.log.levels.WARN)
     return false
   end
+  return true
+end
+
+-- run requests made while the session starts, sent once its server is ready
+local ready_queue = {}
+local preview_on_ready = false
+local preview_open = false
+local start_session
+
+--- Calls `fn` now when the current notebook's server is ready, or queues it
+--- while that server starts (starting one first with `start_on_run`). False when
+--- the request was refused, with the reason notified.
+local function with_server(fn)
+  local bufnr = vim.api.nvim_get_current_buf()
+  if session.is_starting() and session.owns(bufnr) then
+    table.insert(ready_queue, fn)
+    return true
+  end
+  if session.state == "idle" and M.config.start_on_run then
+    if not start_session(bufnr) then
+      return false
+    end
+    vim.notify("[ipynb-peek] starting the kernel…", vim.log.levels.INFO)
+    table.insert(ready_queue, fn)
+    return true
+  end
+  if not require_server_ready() then
+    return false
+  end
+  fn()
   return true
 end
 
@@ -234,7 +275,7 @@ function M.run_cell(advance)
     end
     return
   end
-  if not require_server_ready() or warn_if_unparseable(parsed) then
+  if warn_if_unparseable(parsed) then
     return
   end
   if index == nil then
@@ -246,12 +287,14 @@ function M.run_cell(advance)
     return
   end
   local source = cells.source_from_lines(lines, cell)
-  client.request("execute", { index = index, code = source }, function(decoded)
-    if not decoded.ok then
-      vim.notify("[ipynb-peek] execute error: " .. tostring(decoded.error), vim.log.levels.ERROR)
-    end
+  local accepted = with_server(function()
+    client.request("execute", { index = index, code = source }, function(decoded)
+      if not decoded.ok then
+        vim.notify("[ipynb-peek] execute error: " .. tostring(decoded.error), vim.log.levels.ERROR)
+      end
+    end)
   end)
-  if advance and cells.cell_after(parsed, index) then
+  if accepted and advance and cells.cell_after(parsed, index) then
     cells.jump_to_cell_in_window(win, bufnr, index + 1, 1, false)
   end
 end
@@ -418,9 +461,6 @@ local function run_indices(bufnr, indices, label)
 end
 
 function M.run_all()
-  if not require_server_ready() then
-    return
-  end
   local bufnr = vim.api.nvim_get_current_buf()
   local parsed = cells.parse(bufnr)
   if warn_if_unparseable(parsed) then
@@ -432,7 +472,9 @@ function M.run_all()
       table.insert(indices, position - 1)
     end
   end
-  run_indices(bufnr, indices, "run all")
+  with_server(function()
+    run_indices(bufnr, indices, "run all")
+  end)
 end
 
 local function current_code_cell_index(bufnr)
@@ -454,21 +496,20 @@ local function current_code_cell_index(bufnr)
 end
 
 local function run_dag_slice(kind, label)
-  if not require_server_ready() then
-    return
-  end
   local bufnr = vim.api.nvim_get_current_buf()
   local index = current_code_cell_index(bufnr)
   if index == nil then
     return
   end
-  sync_now(bufnr)
-  client.request("dag_query", { kind = kind, index = index }, function(decoded)
-    if not decoded.ok then
-      vim.notify("[ipynb-peek] " .. label .. ": " .. tostring(decoded.error), vim.log.levels.ERROR)
-      return
-    end
-    run_indices(bufnr, decoded.indices or {}, label)
+  with_server(function()
+    sync_now(bufnr)
+    client.request("dag_query", { kind = kind, index = index }, function(decoded)
+      if not decoded.ok then
+        vim.notify("[ipynb-peek] " .. label .. ": " .. tostring(decoded.error), vim.log.levels.ERROR)
+        return
+      end
+      run_indices(bufnr, decoded.indices or {}, label)
+    end)
   end)
 end
 
@@ -951,11 +992,17 @@ local KEYMAP_ACTIONS = {
     end,
     desc = "ipynb-peek: open preview",
   },
+  start = {
+    fn = function()
+      M.start()
+    end,
+    desc = "ipynb-peek: start kernel session without preview",
+  },
   close = {
     fn = function()
       M.close()
     end,
-    desc = "ipynb-peek: close preview",
+    desc = "ipynb-peek: stop kernel session and close preview",
   },
   run_cell = { fn = M.run_cell, desc = "ipynb-peek: run cell" },
   run_cell_advance = { fn = M.run_cell_and_advance, desc = "ipynb-peek: run cell and advance" },
@@ -1048,29 +1095,17 @@ local function register_session_autocmds(bufnr)
   })
 end
 
-function M.open()
-  local bufnr = vim.api.nvim_get_current_buf()
+--- Starts the server for `bufnr`; the kernel follows on the first run. False
+--- when nothing was started, plus "same-buffer" or "other-buffer" when a session
+--- already exists.
+function start_session(bufnr)
   if not vim.api.nvim_buf_get_name(bufnr):match("%.ipynb$") then
     vim.notify("[ipynb-peek] the current buffer is not an .ipynb notebook", vim.log.levels.ERROR)
-    return
+    return false
   end
   local id, reason = session.begin(bufnr)
   if not id then
-    if reason == "same-buffer" and M.config.browser == "app" and server.ready then
-      -- brings back a closed preview window; an open one is left as is
-      browser.open(server.url, "app", M.config)
-    elseif reason == "same-buffer" then
-      vim.notify(
-        "[ipynb-peek] preview already open for this notebook - :IpynbPeekClose first",
-        vim.log.levels.WARN
-      )
-    else
-      vim.notify(
-        "[ipynb-peek] a preview is already open for another notebook - :IpynbPeekClose first",
-        vim.log.levels.ERROR
-      )
-    end
-    return
+    return false, reason
   end
   runtime.reset()
 
@@ -1092,9 +1127,20 @@ function M.open()
     if M.config.theme == "nvim" then
       send_theme()
     end
-    browser.open(server.url, M.config.browser, M.config)
+    if preview_on_ready then
+      preview_on_ready = false
+      preview_open = true
+      browser.open(server.url, M.config.browser, M.config)
+    end
     warn_if_unparseable(cells.parse(bufnr))
-    schedule_render(bufnr, 0)
+    -- queued runs go out behind the render, which sets the kernel's working directory
+    schedule_render(bufnr, 0, function()
+      local queued = ready_queue
+      ready_queue = {}
+      for _, fn in ipairs(queued) do
+        fn()
+      end
+    end)
     -- with line sync the page lands on the cursor line before the cursor first moves
     if sync_mode() ~= "off" and vim.api.nvim_get_current_buf() == bufnr then
       send_cursor(bufnr, vim.api.nvim_get_current_win())
@@ -1128,7 +1174,7 @@ function M.open()
   })
   if started == false then
     fail_open(tostring(server.error))
-    return
+    return false
   end
 
   stop_startup_timer()
@@ -1144,16 +1190,67 @@ function M.open()
     end
     vim.schedule(function()
       if not stale() and not session.is_active() then
-        fail_open("preview server timed out after " .. M.config.startup_timeout_ms .. "ms")
+        fail_open("server timed out after " .. M.config.startup_timeout_ms .. "ms")
       end
     end)
   end)
 
   register_session_autocmds(bufnr)
   apply_keymaps(bufnr)
+  return true
+end
+
+--- Opens the preview, starting the session first when none is running.
+function M.open()
+  local bufnr = vim.api.nvim_get_current_buf()
+  if session.owns(bufnr) then
+    if preview_on_ready or (preview_open and M.config.browser ~= "app") then
+      vim.notify(
+        "[ipynb-peek] preview already open for this notebook - :IpynbPeekClose first",
+        vim.log.levels.WARN
+      )
+    elseif session.is_active() then
+      -- with browser = "app" this brings back a closed preview window
+      preview_open = true
+      browser.open(server.url, M.config.browser, M.config)
+    else
+      preview_on_ready = true
+    end
+    return
+  end
+  local started, reason = start_session(bufnr)
+  if started then
+    preview_on_ready = true
+  elseif reason == "other-buffer" then
+    vim.notify(
+      "[ipynb-peek] a preview is already open for another notebook - :IpynbPeekClose first",
+      vim.log.levels.ERROR
+    )
+  end
+end
+
+--- Starts the session without a preview; M.open() adds one later.
+function M.start()
+  local bufnr = vim.api.nvim_get_current_buf()
+  if session.owns(bufnr) then
+    vim.notify("[ipynb-peek] the session for this notebook is already running", vim.log.levels.INFO)
+    return
+  end
+  local started, reason = start_session(bufnr)
+  if started then
+    vim.notify("[ipynb-peek] starting the session…", vim.log.levels.INFO)
+  elseif reason == "other-buffer" then
+    vim.notify(
+      "[ipynb-peek] a session is already running for another notebook - :IpynbPeekClose first",
+      vim.log.levels.ERROR
+    )
+  end
 end
 
 function M.close()
+  ready_queue = {}
+  preview_on_ready = false
+  preview_open = false
   cancel_run_all()
   stop_startup_timer()
   client.cancel_debounced()
@@ -1169,6 +1266,7 @@ function M.close()
 end
 
 vim.api.nvim_create_user_command("IpynbPeekOpen", M.open, {})
+vim.api.nvim_create_user_command("IpynbPeekStart", M.start, {})
 vim.api.nvim_create_user_command("IpynbPeekClose", M.close, {})
 vim.api.nvim_create_user_command("IpynbPeekRunCell", function()
   M.run_cell()

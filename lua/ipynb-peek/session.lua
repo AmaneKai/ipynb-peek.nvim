@@ -1,4 +1,4 @@
---- Lifecycle of the (single) preview session as an explicit state machine, so
+--- Lifecycle of the (single) kernel session as an explicit state machine, so
 --- "is it safe to send a command right now" has one answer instead of being
 --- inferred from several flags:
 ---
@@ -9,7 +9,7 @@
 --- Every begin() hands out a fresh id. Async callbacks (server ready, events,
 --- timers) capture the id they were created under and drop themselves via
 --- is_current() once the session they belonged to is gone - a stale callback
---- from a closed preview can never act on a later one.
+--- from a closed session can never act on a later one.
 ---
 --- Pure state: touches no buffers, processes, or timers.
 local M = {}
@@ -36,7 +36,7 @@ end
 
 --- idle -> starting. Returns the new session id, or nil and a reason when a
 --- session already exists (callers show the reason; there is one global
---- server/kernel, so a second notebook cannot be previewed concurrently).
+--- server/kernel, so a second notebook cannot run concurrently).
 function M.begin(bufnr)
   if M.state ~= "idle" then
     return nil, M.bufnr == bufnr and "same-buffer" or "other-buffer"
@@ -82,6 +82,15 @@ end
 
 function M.is_active()
   return M.state == "active"
+end
+
+function M.is_starting()
+  return M.state == "starting"
+end
+
+--- True while a session for `bufnr` is starting or active.
+function M.owns(bufnr)
+  return bufnr ~= nil and M.bufnr == bufnr and (M.state == "starting" or M.state == "active")
 end
 
 --- True while `id` still identifies the live session.
