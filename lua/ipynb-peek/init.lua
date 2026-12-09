@@ -35,6 +35,9 @@ M.config = {
   startup_timeout_ms = 10000,
   --- Run commands with no session running start one without a preview, then run.
   start_on_run = false,
+  --- Run-and-advance on the last cell appends an empty code cell and moves
+  --- into it, unless the last cell is itself empty.
+  new_cell_on_advance = false,
   inline_status = true,
   --- "auto": the page follows the browser's light/dark setting; "nvim": it takes
   --- its colors from the colorscheme and follows :colorscheme changes.
@@ -314,6 +317,22 @@ local function with_server(fn)
   return true
 end
 
+--- Moves to the cell after `index`. On the last cell `new_cell_on_advance`
+--- appends an empty code cell first. The separator line goes in even after a
+--- trailing blank, so the last cell's source stays as it was.
+local function advance_from(win, bufnr, parsed, lines, index)
+  if not cells.cell_after(parsed, index) then
+    if not M.config.new_cell_on_advance or not vim.bo[bufnr].modifiable then
+      return
+    end
+    if cells.source_from_lines(lines, parsed[index + 1]):match("^%s*$") then
+      return
+    end
+    vim.api.nvim_buf_set_lines(bufnr, #lines, #lines, false, { "", "# %%", "" })
+  end
+  cells.jump_to_cell_in_window(win, bufnr, index + 1, 1, false)
+end
+
 function M.run_cell(advance)
   local bufnr = vim.api.nvim_get_current_buf()
   local win = vim.api.nvim_get_current_win()
@@ -322,9 +341,7 @@ function M.run_cell(advance)
   local index, cell = cells.cell_index_at(parsed, line)
   -- stepping over a markdown or raw cell runs nothing, so it needs no server
   if advance and cell and cell.cell_type ~= "code" then
-    if cells.cell_after(parsed, index) then
-      cells.jump_to_cell_in_window(win, bufnr, index + 1, 1, false)
-    end
+    advance_from(win, bufnr, parsed, lines, index)
     return
   end
   if warn_if_unparseable(parsed) then
@@ -346,8 +363,8 @@ function M.run_cell(advance)
       end
     end)
   end)
-  if accepted and advance and cells.cell_after(parsed, index) then
-    cells.jump_to_cell_in_window(win, bufnr, index + 1, 1, false)
+  if accepted and advance then
+    advance_from(win, bufnr, parsed, lines, index)
   end
 end
 

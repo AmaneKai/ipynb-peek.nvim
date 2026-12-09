@@ -436,3 +436,28 @@ describe("M.start and start_on_run", function()
     assert.are.same({ "render", "execute" }, sent())
   end)
 end)
+
+describe("new_cell_on_advance", function()
+  before_each(function()
+    M.config.new_cell_on_advance = true
+  end)
+
+  after_each(function()
+    M.config.new_cell_on_advance = false
+    M.close()
+  end)
+
+  it("appends a code cell after the last one and moves into it", function()
+    local bufnr = make_buffer({ "# %%", "x = 1", "# %%", "y = 2" }, vim.fn.tempname() .. ".ipynb")
+    M.open()
+    last_start_opts.on_ready()
+    vim.api.nvim_win_set_cursor(0, { 4, 0 })
+    M.run_cell_and_advance()
+    assert.are.same({ "# %%", "x = 1", "# %%", "y = 2", "", "# %%", "" }, vim.api.nvim_buf_get_lines(bufnr, 0, -1, false))
+    assert.are.equal(7, vim.api.nvim_win_get_cursor(0)[1])
+
+    -- the empty cell it landed on does not grow another one
+    M.run_cell_and_advance()
+    assert.are.equal(7, vim.api.nvim_buf_line_count(bufnr))
+  end)
+end)
