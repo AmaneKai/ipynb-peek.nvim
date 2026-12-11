@@ -61,14 +61,22 @@ function M.command(python, opts)
   return cmd
 end
 
+--- "[ipynb-peek] " plus the label `opts.label()` gives (the notebook name
+--- while several run), so a background notebook's message says where it is from.
+local function prefixed(opts, text)
+  local label = opts.label and opts.label()
+  return "[ipynb-peek] " .. (label and (label .. ": ") or "") .. text
+end
+
 local function handle_line(self, line, opts)
   if line == "" then
     return
   end
   local ok, msg = pcall(vim.json.decode, line)
   if not ok or type(msg) ~= "table" then
+    local message = prefixed(opts, "received malformed server output: " .. line)
     vim.schedule(function()
-      vim.notify("[ipynb-peek] received malformed server output: " .. line, vim.log.levels.WARN)
+      vim.notify(message, vim.log.levels.WARN)
     end)
     return
   end
@@ -105,6 +113,7 @@ end
 --- opts.preview_apps: embed local apps from kernel outputs in sandboxed frames
 --- opts.port: optional fixed port (random when nil)
 --- opts.on_ready(), opts.on_event(event), opts.on_exit()
+--- opts.label(): optional, a name for stderr and exit notifications, or nil
 function Server:start(opts)
   opts = opts or {}
   if self.job then
@@ -151,8 +160,9 @@ function Server:start(opts)
       end
       for _, line in ipairs(data) do
         if line ~= "" then
+          local message = prefixed(opts, line)
           vim.schedule(function()
-            vim.notify("[ipynb-peek] " .. line, vim.log.levels.WARN)
+            vim.notify(message, vim.log.levels.WARN)
           end)
         end
       end
@@ -172,8 +182,9 @@ function Server:start(opts)
         self.error = (not was_ready and self.error)
           or ("preview server exited unexpectedly (exit " .. exit_code .. ")")
         if was_ready then
+          local message = prefixed(opts, self.error)
           vim.schedule(function()
-            vim.notify("[ipynb-peek] " .. self.error, vim.log.levels.ERROR)
+            vim.notify(message, vim.log.levels.ERROR)
           end)
         end
         if opts.on_exit then

@@ -69,3 +69,39 @@ describe("session state machine", function()
     assert.are.equal("idle", sess.state)
   end)
 end)
+
+describe("sessions per notebook", function()
+  before_each(function()
+    session._reset()
+    session.per_notebook = true
+  end)
+
+  after_each(function()
+    session.per_notebook = false
+  end)
+
+  it("keeps one independent session per buffer", function()
+    local a = session.begin(1)
+    local b = session.begin(2)
+    assert.are.same({ a, b }, session.list())
+    assert.are_not.equal(a.runtime, b.runtime)
+
+    a.runtime:set_cell({ index = 0, status = "idle", has_error = true })
+    assert.is_true(session.runtime_of(1):has_error(0))
+    assert.is_false(session.runtime_of(2):has_error(0))
+
+    assert.is_true(b:activate())
+    a:finish()
+    assert.is_true(b:is_active())
+    assert.are.same({ b }, session.list())
+  end)
+
+  it("hands out the lowest free slot", function()
+    local a = session.begin(1)
+    local b = session.begin(2)
+    local c = session.begin(3)
+    assert.are.same({ 1, 2, 3 }, { a.slot, b.slot, c.slot })
+    b:finish()
+    assert.are.equal(2, session.begin(4).slot)
+  end)
+end)

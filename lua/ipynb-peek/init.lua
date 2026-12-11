@@ -34,6 +34,9 @@ M.config = {
   startup_timeout_ms = 10000,
   --- Run commands with no session running start one without a preview, then run.
   start_on_run = false,
+  --- Every notebook runs its own session: server, kernel and preview. Off, one
+  --- session runs at a time and a second notebook waits for :IpynbPeekClose.
+  kernel_per_notebook = false,
   --- Run-and-advance on the last cell appends an empty code cell and moves
   --- into it, unless the last cell is itself empty.
   new_cell_on_advance = false,
@@ -140,6 +143,7 @@ function M.setup(opts)
     opts = vim.tbl_extend("force", opts, { output = { enable = opts.output } })
   end
   M.config = vim.tbl_deep_extend("force", M.config, opts)
+  session.per_notebook = M.config.kernel_per_notebook == true
   local colors, bad = theme.clean(M.config.theme_colors)
   M.config.theme_colors = colors
   if #bad > 0 then
@@ -155,10 +159,12 @@ function M.setup(opts)
   output.setup(M.config.output, M.config.keymaps.open_output or nil)
 end
 
+local close_all
+
 vim.api.nvim_create_autocmd("VimLeavePre", {
   group = aug,
   callback = function()
-    M.close()
+    close_all()
   end,
 })
 
@@ -171,9 +177,45 @@ local function is_notebook(bufnr)
   return vim.api.nvim_buf_get_name(bufnr):match("%.ipynb$") ~= nil
 end
 
+--- True when `bufnr` is a notebook that gets a session of its own.
+local function own_session(bufnr)
+  return session.per_notebook and is_notebook(bufnr)
+end
+
 --- True while `sess` is active and its notebook buffer still exists.
 local function is_live(sess)
   return sess:is_active() and vim.api.nvim_buf_is_valid(sess.bufnr)
+end
+
+--- File name of `sess`'s notebook while several sessions run, else nil, so
+--- messages from one notebook alone read as they always did. A closed session
+--- keeps the name it had when its close began.
+local function notebook_name(sess)
+  if not sess:is_current() then
+    return sess.closed_name
+  end
+  if session.count() > 1 and vim.api.nvim_buf_is_valid(sess.bufnr) then
+    return vim.fn.fnamemodify(vim.api.nvim_buf_get_name(sess.bufnr), ":t")
+  end
+end
+
+local function labeled(sess, message)
+  local name = notebook_name(sess)
+  return "[ipynb-peek] " .. (name and (name .. ": ") or "") .. message
+end
+
+--- Notifies a message that comes from `sess`, named after its notebook.
+local function say(sess, message, level)
+  vim.notify(labeled(sess, message), level)
+end
+
+--- Port for `sess`: slot k takes `port + k - 1`, so a lone notebook keeps `port`.
+local function slot_port(sess)
+  local port = M.config.port
+  if type(port) == "number" and port ~= 0 then
+    return port + sess.slot - 1
+  end
+  return port
 end
 
 --- The first render of a session sends the queued runs after it: it sets the
@@ -190,7 +232,7 @@ local function schedule_render(sess, delay)
     local content = ipynb.buffer_to_json(bufnr)
     sess.client:request("render", { notebook = content, dir = dir, path = path }, function(decoded)
       if not decoded.ok then
-        vim.notify("[ipynb-peek] render error: " .. tostring(decoded.error), vim.log.levels.ERROR)
+        say(sess, "render error: " .. tostring(decoded.error), vim.log.levels.ERROR)
       end
     end)
     if not sess.rendered then
@@ -212,7 +254,7 @@ local function send_theme(sess)
   local palette = theme.collect(M.config.theme_colors, lang ~= "" and lang or nil)
   sess.client:request("theme", palette, function(decoded)
     if not decoded.ok then
-      vim.notify("[ipynb-peek] theme error: " .. tostring(decoded.error), vim.log.levels.ERROR)
+      say(sess, "theme error: " .. tostring(decoded.error), vim.log.levels.ERROR)
     end
   end)
 end
@@ -245,7 +287,7 @@ local function send_sync_payload(sess)
   end
   sess.client:request("sync", { cells = live_cells }, function(decoded)
     if not decoded.ok then
-      vim.notify("[ipynb-peek] sync error: " .. tostring(decoded.error), vim.log.levels.ERROR)
+      say(sess, "sync error: " .. tostring(decoded.error), vim.log.levels.ERROR)
     end
   end)
 end
@@ -262,9 +304,11 @@ local function schedule_sync(sess)
   end)
 end
 
-local function warn_if_unparseable(parsed)
+--- Warns when `parsed` holds no cells; with `sess`, named after its notebook.
+local function warn_if_unparseable(parsed, sess)
   if #parsed == 0 then
-    vim.notify("[ipynb-peek] found no `# %%` cells in this buffer", vim.log.levels.WARN)
+    local message = "found no `# %%` cells in this buffer"
+    vim.notify(sess and labeled(sess, message) or "[ipynb-peek] " .. message, vim.log.levels.WARN)
     return true
   end
   return false
@@ -277,6 +321,11 @@ local function require_session(bufnr)
     if session.count() == 0 then
       vim.notify(
         "[ipynb-peek] no notebook session is running - :IpynbPeekStart or :IpynbPeekOpen first",
+        vim.log.levels.WARN
+      )
+    elseif own_session(bufnr) then
+      vim.notify(
+        "[ipynb-peek] no session is running for this notebook - :IpynbPeekStart or :IpynbPeekOpen first",
         vim.log.levels.WARN
       )
     else
@@ -305,7 +354,7 @@ local function with_session(bufnr, fn)
     table.insert(sess.ready_queue, fn)
     return true
   end
-  if not sess and M.config.start_on_run and session.count() == 0 then
+  if not sess and M.config.start_on_run and (session.count() == 0 or own_session(bufnr)) then
     local started = start_session(bufnr)
     if not started then
       return false
@@ -364,7 +413,7 @@ function M.run_cell(advance)
   local accepted = with_session(bufnr, function(sess)
     sess.client:request("execute", { index = index, code = source }, function(decoded)
       if not decoded.ok then
-        vim.notify("[ipynb-peek] execute error: " .. tostring(decoded.error), vim.log.levels.ERROR)
+        say(sess, "execute error: " .. tostring(decoded.error), vim.log.levels.ERROR)
       end
     end)
   end)
@@ -469,8 +518,9 @@ local function cancel_run_all(sess, message)
   run.generation = run.generation + 1
   run.waiters = {}
   if had_waiters and message then
+    local text = labeled(sess, "run cancelled: " .. message)
     vim.schedule(function()
-      vim.notify("[ipynb-peek] run cancelled: " .. message, vim.log.levels.WARN)
+      vim.notify(text, vim.log.levels.WARN)
     end)
   end
 end
@@ -502,7 +552,7 @@ local function step_queue(sess, queue, position, generation, label)
       return
     end
     if status_info.has_error then
-      vim.notify("[ipynb-peek] " .. label .. " stopped: cell " .. (entry.index + 1) .. " errored", vim.log.levels.WARN)
+      say(sess, label .. " stopped: cell " .. (entry.index + 1) .. " errored", vim.log.levels.WARN)
       return
     end
     step_queue(sess, queue, position + 1, generation, label)
@@ -515,7 +565,7 @@ local function step_queue(sess, queue, position, generation, label)
     if generation == run.generation then
       run.waiters[entry.index] = nil
     end
-    vim.notify("[ipynb-peek] execute error: " .. tostring(decoded.error), vim.log.levels.ERROR)
+    say(sess, "execute error: " .. tostring(decoded.error), vim.log.levels.ERROR)
   end)
 end
 
@@ -1089,13 +1139,15 @@ local function close_session(sess)
   if not sess:is_current() then
     return
   end
+  -- replies that fail after the close still name the notebook
+  sess.closed_name = notebook_name(sess)
   sess.ready_queue = {}
   sess.preview_on_ready = false
   cancel_run_all(sess)
   stop_startup_timer(sess)
   sess.client:cancel_all()
   sess.server:stop()
-  browser.close()
+  browser.close(sess.slot)
   local bufnr = sess:finish()
   if vim.api.nvim_buf_is_valid(bufnr) then
     vim.api.nvim_clear_autocmds({ group = aug, buffer = bufnr })
@@ -1103,6 +1155,19 @@ local function close_session(sess)
   end
   cells.invalidate(bufnr)
   output.running_changed(bufnr)
+end
+
+function close_all()
+  local errors = {}
+  for _, sess in ipairs(session.list()) do
+    local ok, err = pcall(close_session, sess)
+    if not ok then
+      table.insert(errors, tostring(err))
+    end
+  end
+  if #errors > 0 then
+    vim.notify("[ipynb-peek] closing a session failed: " .. table.concat(errors, "; "), vim.log.levels.ERROR)
+  end
 end
 
 local KEYMAP_ACTIONS = {
@@ -1162,6 +1227,10 @@ vim.api.nvim_create_autocmd({ "BufEnter", "BufWinEnter" }, {
   pattern = "*.ipynb",
   callback = function(args)
     apply_keymaps(args.buf)
+    local sess = session.get(args.buf)
+    if sess then
+      session.touch(sess)
+    end
   end,
 })
 
@@ -1240,9 +1309,11 @@ function start_session(bufnr)
   sess.client = client.new(sess.server)
 
   local function fail_open(message)
+    -- named before the close, while this session still counts
+    local text = labeled(sess, message)
     sess:fail(message)
     close_session(sess)
-    vim.notify("[ipynb-peek] " .. message, vim.log.levels.ERROR)
+    vim.notify(text, vim.log.levels.ERROR)
   end
 
   local function on_ready()
@@ -1256,9 +1327,10 @@ function start_session(bufnr)
     if sess.preview_on_ready then
       sess.preview_on_ready = false
       sess.preview_open = true
-      browser.open(sess.server.url, M.config.browser, M.config)
+      browser.open(sess.server.url, M.config.browser, M.config, sess.slot)
     end
-    warn_if_unparseable(cells.parse(bufnr))
+    -- a notebook readied behind another buffer says which one it is
+    warn_if_unparseable(cells.parse(bufnr), vim.api.nvim_get_current_buf() ~= bufnr and sess or nil)
     schedule_render(sess, 0)
     -- with line sync the page lands on the cursor line before the cursor first moves
     if sync_mode() ~= "off" and vim.api.nvim_get_current_buf() == bufnr then
@@ -1273,7 +1345,10 @@ function start_session(bufnr)
     line_sync = sync_mode() ~= "off",
     preview_apps = M.config.preview_apps,
     live_outputs = M.config.output.enable,
-    port = M.config.port,
+    port = slot_port(sess),
+    label = function()
+      return notebook_name(sess)
+    end,
     on_ready = on_ready,
     on_event = function(event)
       if sess:is_current() then
@@ -1332,7 +1407,7 @@ function M.open()
     elseif sess:is_active() then
       -- with browser = "app" this brings back a closed preview window
       sess.preview_open = true
-      browser.open(sess.server.url, M.config.browser, M.config)
+      browser.open(sess.server.url, M.config.browser, M.config, sess.slot)
     else
       sess.preview_on_ready = true
     end
@@ -1367,17 +1442,42 @@ function M.start()
   end
 end
 
---- Closes the running session, whichever notebook it belongs to.
+--- Closes the current notebook's session. Elsewhere, or with one session for
+--- all notebooks, it closes the only one running.
 function M.close()
-  local sess = session.shown()
+  local bufnr = vim.api.nvim_get_current_buf()
+  local sess = session.get(bufnr)
   if sess then
     close_session(sess)
+    return
   end
+  local list = session.list()
+  if #list == 0 then
+    return
+  end
+  if own_session(bufnr) then
+    vim.notify("[ipynb-peek] no session is running for this notebook", vim.log.levels.WARN)
+  elseif #list == 1 then
+    close_session(list[1])
+  else
+    vim.notify(
+      "[ipynb-peek] several notebook sessions are running - close one from its notebook, or :IpynbPeekCloseAll",
+      vim.log.levels.WARN
+    )
+  end
+end
+
+--- Closes every notebook's session.
+function M.close_all()
+  close_all()
 end
 
 vim.api.nvim_create_user_command("IpynbPeekOpen", M.open, {})
 vim.api.nvim_create_user_command("IpynbPeekStart", M.start, {})
 vim.api.nvim_create_user_command("IpynbPeekClose", M.close, {})
+vim.api.nvim_create_user_command("IpynbPeekCloseAll", function()
+  M.close_all()
+end, {})
 vim.api.nvim_create_user_command("IpynbPeekRunCell", function()
   M.run_cell()
 end, {})

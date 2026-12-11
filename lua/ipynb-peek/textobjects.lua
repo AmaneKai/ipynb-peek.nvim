@@ -111,7 +111,7 @@ end
 function M.jump_error(direction)
   local bufnr = vim.api.nvim_get_current_buf()
   local line = vim.api.nvim_win_get_cursor(0)[1]
-  local rt = session.runtime_of()
+  local rt = session.runtime_of(bufnr)
   local target = M.error_target(cells.parse(bufnr), line, direction, function(index)
     return rt:has_error(index)
   end)
@@ -125,7 +125,7 @@ end
 function M.jump_stale(direction)
   local bufnr = vim.api.nvim_get_current_buf()
   local line = vim.api.nvim_win_get_cursor(0)[1]
-  local rt = session.runtime_of()
+  local rt = session.runtime_of(bufnr)
   local target = M.stale_target(cells.parse(bufnr), line, direction, function(index)
     return rt:is_stale(index)
   end)

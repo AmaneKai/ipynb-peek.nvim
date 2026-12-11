@@ -33,9 +33,17 @@ M.app_browsers = {
 }
 M.app_profile = "ipynb-peek"
 
--- handoff_url: launched into a browser another Neovim owns; fallback_url: handed
--- to vim.ui.open. Neither can be tracked, so reopening the same URL is skipped.
-local app_job, handoff_url, fallback_url = nil, nil, nil
+-- One app window per notebook slot, each on its own profile dir, so a window
+-- lives and closes with its own session. Per slot: job; handoff_url, launched
+-- into a browser another Neovim owns; fallback_url, handed to vim.ui.open.
+-- Neither URL can be tracked, so reopening the same one is skipped.
+local windows = {}
+
+local function window(slot)
+  slot = slot or 1
+  windows[slot] = windows[slot] or {}
+  return windows[slot]
+end
 
 --- Returns `configured` when it is executable, else the first installed
 --- Chromium-family browser from `M.app_browsers`, or nil.
@@ -66,8 +74,20 @@ function M.app_command(url, exe, data_dir)
   }
 end
 
-function M.app_running()
-  return app_job ~= nil and vim.fn.jobwait({ app_job }, 0)[1] == -1
+--- Profile dir of the app window for notebook slot `slot` (default 1): slot 1
+--- keeps the original dir, slot k gets a sibling with the suffix "-k".
+function M.profile_dir(slot)
+  local dir = vim.fn.stdpath("state") .. "/ipynb-peek/browser"
+  if slot and slot > 1 then
+    return dir .. "-" .. slot
+  end
+  return dir
+end
+
+--- True while the app window of `slot` (default 1) runs.
+function M.app_running(slot)
+  local job = window(slot).job
+  return job ~= nil and vim.fn.jobwait({ job }, 0)[1] == -1
 end
 
 --- True when a live browser process on this host holds the profile in
@@ -83,20 +103,21 @@ local function notify(msg, level)
   vim.notify("[ipynb-peek] " .. msg, level)
 end
 
-local function open_app(url, app_browser)
-  local data_dir = vim.fn.stdpath("state") .. "/ipynb-peek/browser"
-  if M.app_running() then
+local function open_app(url, app_browser, slot)
+  local win = window(slot)
+  local data_dir = M.profile_dir(slot)
+  if M.app_running(slot) then
     notify("preview window already open", vim.log.levels.INFO)
     return
   end
-  if handoff_url == url and M.profile_in_use(data_dir) then
+  if win.handoff_url == url and M.profile_in_use(data_dir) then
     notify(
       "preview window is open in another Neovim's browser; :IpynbPeekClose first for a new one",
       vim.log.levels.INFO
     )
     return
   end
-  if fallback_url == url then
+  if win.fallback_url == url then
     notify(
       "preview already opened in the default browser; :IpynbPeekClose first to open it again",
       vim.log.levels.INFO
@@ -110,7 +131,7 @@ local function open_app(url, app_browser)
         and ("app_browser " .. app_browser .. " is not executable")
       or ('browser = "app" needs one of: ' .. table.concat(M.app_browsers, ", "))
     notify(reason .. "; opening the default browser instead", vim.log.levels.WARN)
-    fallback_url = url
+    win.fallback_url = url
     vim.ui.open(url)
     return
   end
@@ -127,10 +148,10 @@ local function open_app(url, app_browser)
       end
     end,
     on_exit = function(_, code)
-      if app_job ~= job then
+      if win.job ~= job then
         return
       end
-      app_job = nil
+      win.job = nil
       if code ~= 0 then
         notify(
           ("%s exited (code %d)%s; preview at %s"):format(
@@ -148,17 +169,30 @@ local function open_app(url, app_browser)
     notify("failed to start " .. exe .. "; preview at " .. url, vim.log.levels.ERROR)
     return
   end
-  app_job = job
-  handoff_url = handoff and url or nil
+  win.job = job
+  win.handoff_url = handoff and url or nil
 end
 
---- Closes the app window opened by `browser = "app"`, if it is still running.
-function M.close()
-  handoff_url, fallback_url = nil, nil
-  if app_job then
-    local job = app_job
-    app_job = nil
+local function close_window(slot)
+  local win = windows[slot]
+  windows[slot] = nil
+  local job = win and win.job
+  if job then
+    -- cleared first, so the exit it causes is not reported as a crash
+    win.job = nil
     pcall(vim.fn.jobstop, job)
+  end
+end
+
+--- Closes the app window `browser = "app"` opened for notebook slot `slot`, if
+--- it still runs; with no slot, every one.
+function M.close(slot)
+  if slot then
+    close_window(slot)
+    return
+  end
+  for open_slot in pairs(windows) do
+    close_window(open_slot)
   end
 end
 
@@ -169,8 +203,9 @@ end
 ---     for "{url}" or appended
 ---   - `"default"` or `nil`: `vim.ui.open(url)`
 --- `opts.app_browser` overrides the executable for `"app"`; `opts.copy_url` also
---- copies the URL over OSC 52 when `preference` is false.
-function M.open(url, preference, opts)
+--- copies the URL over OSC 52 when `preference` is false. `slot` (default 1) is
+--- the notebook's slot, which picks its `"app"` window.
+function M.open(url, preference, opts, slot)
   opts = opts or {}
   if preference == false then
     local copied = opts.copy_url
@@ -184,7 +219,7 @@ function M.open(url, preference, opts)
     return
   end
   if preference == "app" then
-    open_app(url, opts.app_browser)
+    open_app(url, opts.app_browser, slot)
     return
   end
   local cmd = M.command(url, preference)

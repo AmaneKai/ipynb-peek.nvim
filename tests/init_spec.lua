@@ -475,3 +475,91 @@ describe("new_cell_on_advance", function()
     assert.are.equal(7, vim.api.nvim_buf_line_count(bufnr))
   end)
 end)
+
+describe("kernel_per_notebook", function()
+  local orig_notify = vim.notify
+  local notifications
+
+  before_each(function()
+    M.close_all()
+    requests = {}
+    server_start_calls = 0
+    notifications = {}
+    vim.notify = function(msg)
+      table.insert(notifications, msg)
+    end
+  end)
+
+  after_each(function()
+    vim.notify = orig_notify
+    M.close_all()
+    M.setup({ kernel_per_notebook = false })
+    M.config.port = nil
+  end)
+
+  it("is off by default: the running session belongs to its notebook only", function()
+    assert.is_false(M.config.kernel_per_notebook)
+    make_buffer({ "# %%", "1" }, vim.fn.tempname() .. ".ipynb")
+    M.start()
+    last_start_opts.on_ready()
+    make_buffer({ "# %%", "2" }, vim.fn.tempname() .. ".ipynb")
+    requests = {}
+    vim.api.nvim_win_set_cursor(0, { 2, 0 })
+    M.run_cell()
+    assert.are.same({}, requests)
+    assert.are.equal(
+      "[ipynb-peek] this command belongs to the notebook with the running session",
+      notifications[#notifications]
+    )
+
+    M.close()
+    assert.is_nil(live())
+  end)
+
+  it("gives every notebook its own server, port and runs", function()
+    M.setup({ kernel_per_notebook = true })
+    M.config.port = 8900
+    make_buffer({ "# %%", "1" }, vim.fn.tempname() .. ".ipynb")
+    M.start()
+    local a_opts = last_start_opts
+    a_opts.on_ready()
+
+    local b = make_buffer({ "# %%", "2" }, vim.fn.tempname() .. ".ipynb")
+    vim.api.nvim_win_set_cursor(0, { 2, 0 })
+    M.run_cell()
+    assert.are.equal(
+      "[ipynb-peek] no session is running for this notebook - :IpynbPeekStart or :IpynbPeekOpen first",
+      notifications[#notifications]
+    )
+    M.start()
+    local b_opts = last_start_opts
+    b_opts.on_ready()
+    assert.are.equal(2, server_start_calls)
+    assert.are.same({ 8900, 8901 }, { a_opts.port, b_opts.port })
+
+    requests = {}
+    M.run_cell()
+    assert.are.equal("execute", requests[1].cmd)
+    assert.are.equal(session.get(b).server, requests[1].server)
+    requests[1].cb({ ok = false, error = "boom" })
+    local name = vim.fn.fnamemodify(vim.api.nvim_buf_get_name(b), ":t")
+    assert.are.equal("[ipynb-peek] " .. name .. ": execute error: boom", notifications[#notifications])
+  end)
+
+  it("closes the current notebook's session and leaves the others running", function()
+    M.setup({ kernel_per_notebook = true })
+    local a = make_buffer({ "# %%", "1" }, vim.fn.tempname() .. ".ipynb")
+    M.start()
+    last_start_opts.on_ready()
+    local b = make_buffer({ "# %%", "2" }, vim.fn.tempname() .. ".ipynb")
+    M.start()
+    last_start_opts.on_ready()
+
+    M.close()
+    assert.is_nil(session.get(b))
+    assert.is_true(session.get(a):is_active())
+
+    M.close_all()
+    assert.is_nil(live())
+  end)
+end)

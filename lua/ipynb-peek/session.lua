@@ -6,7 +6,8 @@
 ---              \          \
 ---               +----------+--> error -> stopping -> idle
 ---
---- The live session is kept by its notebook buffer, one at a time.
+--- Live sessions are kept by notebook buffer: one at a time, or with
+--- `per_notebook` one for each notebook.
 --- Every begin() hands out a new Session with a fresh id. Async callbacks
 --- (server ready, events, timers) capture the Session they were created under
 --- and drop themselves via is_current() once it is gone - a stale callback
@@ -29,6 +30,9 @@ local TRANSITIONS = {
 -- read for buffers without a session; never written to
 local EMPTY_RUNTIME = runtime.new()
 
+--- Set from the kernel_per_notebook option.
+M.per_notebook = false
+
 local Session = {}
 Session.__index = Session
 M.Session = Session
@@ -37,26 +41,41 @@ M.Session = Session
 local by_buf = {}
 -- shared by every session, so an id is never handed out twice
 local last_id = 0
+local last_use = 0
 
 local function transition(sess, to)
   assert(TRANSITIONS[sess.state][to], ("invalid session transition %s -> %s"):format(sess.state, to))
   sess.state = to
 end
 
+--- Lowest slot number no live session holds.
+local function free_slot()
+  local taken = {}
+  for _, sess in pairs(by_buf) do
+    taken[sess.slot] = true
+  end
+  local slot = 1
+  while taken[slot] do
+    slot = slot + 1
+  end
+  return slot
+end
+
 --- idle -> starting for `bufnr`. Returns the new Session, or nil and a
 --- reason: "same-buffer" when `bufnr` already has one, "other-buffer" when
---- another notebook has one.
+--- another notebook has one and sessions are not per notebook.
 function M.begin(bufnr)
   if by_buf[bufnr] then
     return nil, "same-buffer"
   end
-  if next(by_buf) then
+  if not M.per_notebook and next(by_buf) then
     return nil, "other-buffer"
   end
   last_id = last_id + 1
   local sess = setmetatable({
     id = last_id,
     bufnr = bufnr,
+    slot = free_slot(),
     state = "idle",
     --- Why the session entered "error"; kept on the object after it finished.
     error = nil,
@@ -72,9 +91,11 @@ function M.begin(bufnr)
     run = { waiters = {}, generation = 0 },
     --- key of the last cursor position sent to the preview
     last_cursor = nil,
+    used = 0,
   }, Session)
   transition(sess, "starting")
   by_buf[bufnr] = sess
+  M.touch(sess)
   return sess
 end
 
@@ -159,16 +180,36 @@ function M.owns(bufnr)
   return sess ~= nil and (sess.state == "starting" or sess.state == "active")
 end
 
---- The session whose state every buffer shows: the one running, if any.
-function M.shown()
-  local _, sess = next(by_buf)
-  return sess
+--- The session whose state `bufnr` shows: its own, or the one running when
+--- sessions are not per notebook.
+function M.shown(bufnr)
+  if M.per_notebook then
+    return M.get(bufnr)
+  end
+  return M.recent()
 end
 
---- The runtime the buffers show, or an empty one when no session runs.
-function M.runtime_of()
-  local sess = M.shown()
+--- The runtime `bufnr` shows, or an empty one when there is none.
+function M.runtime_of(bufnr)
+  local sess = M.shown(bufnr)
   return sess and sess.runtime or EMPTY_RUNTIME
+end
+
+--- Marks `sess` as the most recently used session.
+function M.touch(sess)
+  last_use = last_use + 1
+  sess.used = last_use
+end
+
+--- The most recently used live session (the only one while one runs).
+function M.recent()
+  local recent
+  for _, sess in pairs(by_buf) do
+    if not recent or sess.used > recent.used then
+      recent = sess
+    end
+  end
+  return recent
 end
 
 --- Test helper: drops every session. Ids keep counting, so a Session from
