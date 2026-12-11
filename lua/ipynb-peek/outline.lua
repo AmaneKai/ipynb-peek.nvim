@@ -2,7 +2,6 @@
 --- floating window. Selecting a row jumps to that cell in the buffer.
 local cells = require("ipynb-peek.cells")
 local float = require("ipynb-peek.float")
-local runtime = require("ipynb-peek.runtime")
 local session = require("ipynb-peek.session")
 
 local M = {}
@@ -105,9 +104,10 @@ end
 function M.open(bufnr)
   bufnr = bufnr or vim.api.nvim_get_current_buf()
   local parsed, lines = cells.snapshot(bufnr)
-  local same_session = session.is_active() and session.bufnr == bufnr
-  local statuses = same_session and runtime.cells or {}
-  local stale_map = same_session and runtime.stale or {}
+  local sess = session.get(bufnr)
+  local same_session = sess ~= nil and sess:is_active()
+  local statuses = same_session and sess.runtime.cells or {}
+  local stale_map = same_session and sess.runtime.stale or {}
   local rows = M.entries(parsed, lines, statuses, stale_map)
   if #rows == 0 then
     vim.notify("[ipynb-peek] no cells to show", vim.log.levels.INFO)

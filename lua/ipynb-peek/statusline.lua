@@ -1,6 +1,5 @@
 --- Statusline component for lualine / heirline / plain 'statusline'.
 local session = require("ipynb-peek.session")
-local runtime = require("ipynb-peek.runtime")
 
 local M = {}
 
@@ -43,7 +42,8 @@ local function ensure_redraw_timer(busy)
         if not timer or timer:is_closing() then
           return
         end
-        if runtime.busy() == nil or not session.is_active() then
+        local sess = session.shown()
+        if not (sess and sess:is_active() and sess.runtime:busy() ~= nil) then
           stop_timer(timer)
         end
         vim.cmd.redrawstatus()
@@ -55,20 +55,22 @@ local function ensure_redraw_timer(busy)
 end
 
 function M.kernel_status()
-  local active = session.is_active()
-  local _, busy_ms = runtime.busy()
+  local active = M.is_active()
+  local rt = session.runtime_of()
+  local _, busy_ms = rt:busy()
   ensure_redraw_timer(active and busy_ms ~= nil)
   return M.format({
     active = active,
-    name = runtime.kernel.name,
-    running = runtime.kernel.running,
+    name = rt.kernel.name,
+    running = rt.kernel.running,
     busy_ms = busy_ms,
-    stale_count = runtime.stale_count(),
+    stale_count = rt:stale_count(),
   })
 end
 
 function M.is_active()
-  return session.is_active()
+  local sess = session.shown()
+  return sess ~= nil and sess:is_active()
 end
 
 return M

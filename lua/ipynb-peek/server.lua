@@ -1,15 +1,24 @@
+--- One Python preview/kernel server process (`python/server.py`) per Server;
+--- each session owns its own.
 local M = {}
 
-local job_id = nil
-local next_request_id = 0
-local pending = {}
-local stopping = false
+local Server = {}
+Server.__index = Server
+M.Server = Server
 
-M.port = nil
-M.url = nil
-M.ready = false
-M.error = nil
-M.token = nil
+function M.new()
+  return setmetatable({
+    job = nil,
+    next_request_id = 0,
+    pending = {},
+    stopping = false,
+    port = nil,
+    url = nil,
+    ready = false,
+    error = nil,
+    token = nil,
+  }, Server)
+end
 
 --- Resolves the Python executable to launch `python/server.py`.
 function M.find_python(configured)
@@ -52,7 +61,7 @@ function M.command(python, opts)
   return cmd
 end
 
-local function handle_line(line, opts)
+local function handle_line(self, line, opts)
   if line == "" then
     return
   end
@@ -64,18 +73,18 @@ local function handle_line(line, opts)
     return
   end
   if msg.type == "ready" then
-    M.token = msg.token
-    M.url = msg.url
-    M.port = msg.port
-    M.ready = M.token ~= nil and M.url ~= nil and M.port ~= nil
-    if M.ready and opts.on_ready then
+    self.token = msg.token
+    self.url = msg.url
+    self.port = msg.port
+    self.ready = self.token ~= nil and self.url ~= nil and self.port ~= nil
+    if self.ready and opts.on_ready then
       vim.schedule(opts.on_ready)
     end
   elseif msg.type == "fatal" then
-    M.error = msg.error
+    self.error = msg.error
   elseif msg.type == "response" then
-    local callback = pending[msg.id]
-    pending[msg.id] = nil
+    local callback = self.pending[msg.id]
+    self.pending[msg.id] = nil
     if callback then
       vim.schedule(function()
         callback(msg)
@@ -88,7 +97,7 @@ local function handle_line(line, opts)
   end
 end
 
---- Starts the Python preview/kernel server (`python/server.py`).
+--- Starts the server process.
 --- opts.server_script: absolute path to `python/server.py`
 --- opts.python: optional Python executable path/name
 --- opts.preview_html: render raw HTML in markdown cells
@@ -96,30 +105,30 @@ end
 --- opts.preview_apps: embed local apps from kernel outputs in sandboxed frames
 --- opts.port: optional fixed port (random when nil)
 --- opts.on_ready(), opts.on_event(event), opts.on_exit()
-function M.start(opts)
+function Server:start(opts)
   opts = opts or {}
-  if job_id then
+  if self.job then
     return true
   end
 
   local python = M.find_python(opts.python)
   if not python then
-    M.error = "python3 not found on PATH"
+    self.error = "python3 not found on PATH"
     return false
   end
 
   local cmd, cmd_error = M.command(python, opts)
   if not cmd then
-    M.error = cmd_error
+    self.error = cmd_error
     return false
   end
 
-  M.port = nil
-  M.url = nil
-  M.ready = false
-  M.error = nil
-  M.token = nil
-  stopping = false
+  self.port = nil
+  self.url = nil
+  self.ready = false
+  self.error = nil
+  self.token = nil
+  self.stopping = false
 
   local stdout_partial = ""
   local started_job_id
@@ -127,17 +136,17 @@ function M.start(opts)
   local spawned, result = pcall(vim.fn.jobstart, cmd, {
     stdout_buffered = false,
     on_stdout = function(_, data)
-      if job_id ~= started_job_id then
+      if self.job ~= started_job_id then
         return
       end
       data[1] = stdout_partial .. data[1]
       stdout_partial = table.remove(data)
       for _, line in ipairs(data) do
-        handle_line(line, opts)
+        handle_line(self, line, opts)
       end
     end,
     on_stderr = function(_, data)
-      if job_id ~= started_job_id then
+      if self.job ~= started_job_id then
         return
       end
       for _, line in ipairs(data) do
@@ -149,22 +158,22 @@ function M.start(opts)
       end
     end,
     on_exit = function(_, exit_code)
-      if job_id ~= started_job_id then
+      if self.job ~= started_job_id then
         return
       end
-      local was_ready = M.ready
-      job_id = nil
-      M.fail_pending("preview server exited")
-      M.ready = false
-      M.url = nil
-      M.port = nil
-      M.token = nil
-      if not stopping then
-        M.error = (not was_ready and M.error)
+      local was_ready = self.ready
+      self.job = nil
+      self:fail_pending("preview server exited")
+      self.ready = false
+      self.url = nil
+      self.port = nil
+      self.token = nil
+      if not self.stopping then
+        self.error = (not was_ready and self.error)
           or ("preview server exited unexpectedly (exit " .. exit_code .. ")")
         if was_ready then
           vim.schedule(function()
-            vim.notify("[ipynb-peek] " .. M.error, vim.log.levels.ERROR)
+            vim.notify("[ipynb-peek] " .. self.error, vim.log.levels.ERROR)
           end)
         end
         if opts.on_exit then
@@ -174,37 +183,37 @@ function M.start(opts)
     end,
   })
   if not spawned then
-    M.error = "failed to start Python preview server (" .. tostring(result) .. ")"
-    M.port = nil
-    M.token = nil
+    self.error = "failed to start Python preview server (" .. tostring(result) .. ")"
+    self.port = nil
+    self.token = nil
     return false
   end
   started_job_id = result
   if started_job_id <= 0 then
-    M.error = "failed to start Python preview server (jobstart returned " .. started_job_id .. ")"
-    M.port = nil
-    M.token = nil
+    self.error = "failed to start Python preview server (jobstart returned " .. started_job_id .. ")"
+    self.port = nil
+    self.token = nil
     return false
   end
-  job_id = started_job_id
+  self.job = started_job_id
   return true
 end
 
-function M.send(command_type, fields, on_result)
-  if not job_id or not M.ready then
+function Server:send(command_type, fields, on_result)
+  if not self.job or not self.ready then
     vim.notify("[ipynb-peek] server not running", vim.log.levels.WARN)
     return false
   end
   local msg = vim.tbl_extend("force", fields or {}, { type = command_type })
   if on_result then
-    next_request_id = next_request_id + 1
-    msg.id = next_request_id
-    pending[msg.id] = on_result
+    self.next_request_id = self.next_request_id + 1
+    msg.id = self.next_request_id
+    self.pending[msg.id] = on_result
   end
-  local ok = pcall(vim.fn.chansend, job_id, vim.json.encode(msg) .. "\n")
+  local ok = pcall(vim.fn.chansend, self.job, vim.json.encode(msg) .. "\n")
   if not ok then
     if msg.id then
-      pending[msg.id] = nil
+      self.pending[msg.id] = nil
     end
     vim.notify("[ipynb-peek] failed to write to the preview server", vim.log.levels.WARN)
     return false
@@ -212,9 +221,9 @@ function M.send(command_type, fields, on_result)
   return true
 end
 
-function M.fail_pending(reason)
-  local callbacks = pending
-  pending = {}
+function Server:fail_pending(reason)
+  local callbacks = self.pending
+  self.pending = {}
   for _, callback in pairs(callbacks) do
     vim.schedule(function()
       callback({ ok = false, error = reason })
@@ -222,19 +231,19 @@ function M.fail_pending(reason)
   end
 end
 
-function M.stop()
-  stopping = true
-  M.fail_pending("preview server stopped")
-  if job_id then
-    pcall(vim.fn.chanclose, job_id, "stdin")
-    vim.fn.jobstop(job_id)
-    job_id = nil
-    M.ready = false
-    M.url = nil
+function Server:stop()
+  self.stopping = true
+  self:fail_pending("preview server stopped")
+  if self.job then
+    pcall(vim.fn.chanclose, self.job, "stdin")
+    vim.fn.jobstop(self.job)
+    self.job = nil
+    self.ready = false
+    self.url = nil
   end
-  M.port = nil
-  M.token = nil
-  M.error = nil
+  self.port = nil
+  self.token = nil
+  self.error = nil
 end
 
 return M

@@ -7,13 +7,18 @@ local server_stub = {
   port = 1,
   ready = true,
   url = "http://127.0.0.1:1/?token=t",
-  start = function(opts)
+  start = function(_, opts)
     server_start_calls = server_start_calls + 1
     last_start_opts = opts
     return true
   end,
-  stop = function() end,
+  stop = function(self)
+    self.stopped = true
+  end,
 }
+server_stub.new = function()
+  return setmetatable({}, { __index = server_stub })
+end
 package.loaded["ipynb-peek.server"] = server_stub
 local browser_calls = {}
 package.loaded["ipynb-peek.browser"] = {
@@ -22,25 +27,34 @@ package.loaded["ipynb-peek.browser"] = {
   end,
   close = function() end,
 }
-package.loaded["ipynb-peek.client"] = {
-  request = function(cmd, fields, cb)
-    table.insert(requests, { cmd = cmd, fields = fields, cb = cb })
+local client_stub = {
+  request = function(self, cmd, fields, cb)
+    table.insert(requests, { cmd = cmd, fields = fields, cb = cb, server = self.server })
   end,
-  debounce = function(_, _, callback)
+  debounce = function(_, _, _, callback)
     callback()
   end,
-  throttle = function(_, _, callback)
+  throttle = function(_, _, _, callback)
     callback()
   end,
   debounced_request = function() end,
-  cancel_key = function(key)
+  cancel_key = function(_, key)
     table.insert(cancelled_keys, key)
   end,
-  cancel_debounced = function() end,
+  cancel_all = function() end,
 }
+client_stub.new = function(srv)
+  return setmetatable({ server = srv }, { __index = client_stub })
+end
+package.loaded["ipynb-peek.client"] = client_stub
 
 local M = require("ipynb-peek")
 local session = require("ipynb-peek.session")
+
+-- the session that runs, when one does
+local function live()
+  return session.list()[1]
+end
 
 local function make_buffer(lines, name)
   local bufnr = vim.api.nvim_create_buf(false, true)
@@ -188,18 +202,18 @@ describe("M.open / M.close regressions", function()
     local first = make_buffer({ "# %%", "x = 1" }, vim.fn.tempname() .. ".ipynb")
     M.open()
     last_start_opts.on_ready()
-    assert.is_true(session.is_active())
+    assert.is_true(live():is_active())
     M.close()
 
     local second = make_buffer({ "# %%", "y = 2" }, vim.fn.tempname() .. ".ipynb")
     M.open()
     last_start_opts.on_ready()
-    assert.is_true(session.is_active())
-    assert.are.equal(second, session.bufnr)
+    assert.is_true(live():is_active())
+    assert.are.equal(second, live().bufnr)
 
     vim.api.nvim_buf_delete(first, { force = true })
-    assert.is_true(session.is_active())
-    assert.are.equal(second, session.bufnr)
+    assert.is_true(live():is_active())
+    assert.are.equal(second, live().bufnr)
   end)
 
   it("does not trigger render on BufEnter or BufWritePost (uses sync on save)", function()
@@ -281,17 +295,17 @@ describe("M.open / M.close regressions", function()
     vim.notify = orig_notify
     assert.are.equal(1, server_start_calls)
     assert.is_truthy(notifications[1]:find("already open for another notebook", 1, true))
-    assert.are.equal(first, session.bufnr)
+    assert.are.equal(first, live().bufnr)
   end)
 
   it("tears down cleanly on unexpected server exit while active", function()
     make_buffer({ "# %%", "1" }, vim.fn.tempname() .. ".ipynb")
     M.open()
     last_start_opts.on_ready()
-    assert.is_true(session.is_active())
+    assert.is_true(live():is_active())
 
     last_start_opts.on_exit()
-    assert.are.equal("idle", session.state)
+    assert.is_nil(live())
   end)
 end)
 
@@ -388,7 +402,7 @@ describe("M.start and start_on_run", function()
     make_buffer({ "# %%", "x = 1" }, vim.fn.tempname() .. ".ipynb")
     M.start()
     last_start_opts.on_ready()
-    assert.is_true(session.is_active())
+    assert.is_true(live():is_active())
     assert.are.same({}, browser_calls)
 
     requests = {}
@@ -422,7 +436,7 @@ describe("M.start and start_on_run", function()
   it("holds a run made before the startup render until the render has gone out", function()
     local client = package.loaded["ipynb-peek.client"]
     local debounce, render = client.debounce, nil
-    client.debounce = function(_, _, callback)
+    client.debounce = function(_, _, _, callback)
       render = callback
     end
     make_buffer({ "# %%", "x = 1" }, vim.fn.tempname() .. ".ipynb")

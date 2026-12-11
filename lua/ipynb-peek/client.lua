@@ -1,17 +1,27 @@
+--- Requests to one Server plus the debounce/throttle timers of the session
+--- that owns it; every session has its own Client, so keys never collide.
 local M = {}
 local uv = vim.uv or vim.loop
-local server = require("ipynb-peek.server")
 
-local timers = {}
-local throttled = {}
-local key_generations = {}
-local cancel_generation = 0
+local Client = {}
+Client.__index = Client
+M.Client = Client
 
---- Sends a command to the server over its stdio pipe (see server.send).
+function M.new(srv)
+  return setmetatable({
+    server = srv,
+    timers = {},
+    throttled = {},
+    key_generations = {},
+    cancel_generation = 0,
+  }, Client)
+end
+
+--- Sends a command to the server over its stdio pipe (see Server:send).
 --- The server pushes rendered/execution state to connected browser clients
 --- over SSE; the response here only carries { ok, error }.
-function M.request(command_type, fields, on_result)
-  server.send(command_type, fields, on_result)
+function Client:request(command_type, fields, on_result)
+  self.server:send(command_type, fields, on_result)
 end
 
 local function close_timer(timer)
@@ -22,28 +32,28 @@ local function close_timer(timer)
 end
 
 --- Cancels any pending debounced callback for a single `key`.
-function M.cancel_key(key)
-  key_generations[key] = (key_generations[key] or 0) + 1
-  throttled[key] = nil
-  local existing = timers[key]
-  timers[key] = nil
+function Client:cancel_key(key)
+  self.key_generations[key] = (self.key_generations[key] or 0) + 1
+  self.throttled[key] = nil
+  local existing = self.timers[key]
+  self.timers[key] = nil
   close_timer(existing)
 end
 
 --- Debounces arbitrary work by `key` so rapid bursts coalesce cleanly.
-function M.debounce(key, delay, callback)
-  M.cancel_key(key)
-  local generation = key_generations[key]
-  local scheduled_cancel = cancel_generation
+function Client:debounce(key, delay, callback)
+  self:cancel_key(key)
+  local generation = self.key_generations[key]
+  local scheduled_cancel = self.cancel_generation
   local timer = uv.new_timer()
-  timers[key] = timer
+  self.timers[key] = timer
   timer:start(delay, 0, function()
     close_timer(timer)
-    if timers[key] == timer then
-      timers[key] = nil
+    if self.timers[key] == timer then
+      self.timers[key] = nil
     end
     vim.schedule(function()
-      if cancel_generation ~= scheduled_cancel or key_generations[key] ~= generation then
+      if self.cancel_generation ~= scheduled_cancel or self.key_generations[key] ~= generation then
         return
       end
       callback()
@@ -53,31 +63,32 @@ end
 
 --- Runs `callback` at once, then at most once per `delay` ms: calls landing
 --- inside the window collapse into one trailing run of the newest callback.
-function M.throttle(key, delay, callback)
-  if timers[key] then
-    throttled[key] = callback
+function Client:throttle(key, delay, callback)
+  if self.timers[key] then
+    self.throttled[key] = callback
     return
   end
   callback()
-  M.debounce(key, delay, function()
-    local trailing = throttled[key]
+  self:debounce(key, delay, function()
+    local trailing = self.throttled[key]
     if trailing then
-      M.throttle(key, delay, trailing)
+      self:throttle(key, delay, trailing)
     end
   end)
 end
 
-function M.debounced_request(key, delay, command_type, fields, on_result)
-  M.debounce(key, delay, function()
-    M.request(command_type, fields, on_result)
+function Client:debounced_request(key, delay, command_type, fields, on_result)
+  self:debounce(key, delay, function()
+    self:request(command_type, fields, on_result)
   end)
 end
 
-function M.cancel_debounced()
-  cancel_generation = cancel_generation + 1
-  throttled = {}
-  for key, timer in pairs(timers) do
-    timers[key] = nil
+--- Cancels every pending debounce and throttle of this client.
+function Client:cancel_all()
+  self.cancel_generation = self.cancel_generation + 1
+  self.throttled = {}
+  for key, timer in pairs(self.timers) do
+    self.timers[key] = nil
     close_timer(timer)
   end
 end
