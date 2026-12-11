@@ -51,6 +51,7 @@ Neovim starts one Python process, the server. The server sends HTML to your brow
 | `:IpynbPeekOpen` | `<leader>jo` | Start the server and open the preview |
 | `:IpynbPeekClose` | `<leader>jc` | Stop the server and the kernel |
 | `:IpynbPeekStart` | | Start the kernel without the preview |
+| `:IpynbPeekCloseAll` | | Stop every notebook's server and kernel |
 | **Run** | | |
 | `:IpynbPeekRunCell` | `<leader>jr` | Run the current cell |
 | `:IpynbPeekRunCellAndAdvance` | `<leader>jn` | Run the current cell and go to the next cell |
@@ -111,6 +112,7 @@ require("ipynb-peek").setup({
   startup_timeout_ms = 10000,
   line_sync = "off",         -- "off", "forward" or "both" (see Scroll sync)
   start_on_run = false,      -- a run with no session starts the kernel without the preview
+  kernel_per_notebook = false, -- each notebook gets its own server and kernel
   new_cell_on_advance = false, -- run and advance on the last cell adds a new code cell
   output = {
     enable = false,          -- show outputs under code cells (see Outputs in Neovim)
@@ -164,6 +166,19 @@ Markdown cells follow by block (heading, paragraph, list item). Links, buttons a
 ### Over SSH
 
 Set `browser = false` and a fixed port such as `port = 8899`. On your own computer, run `ssh -L 8899:127.0.0.1:8899 host`. Then open the address that Neovim shows. With `copy_url = true`, the address also goes to your clipboard.
+
+### Several notebooks
+
+By default one session runs at a time. To start one in another notebook, close the first with `:IpynbPeekClose`.
+
+With `kernel_per_notebook = true`, every notebook gets its own session: its own server, kernel and preview. Several notebooks run at the same time and keep their own variables. Each one is another Python server and kernel in memory.
+
+- Commands act on the notebook in the current buffer. `:IpynbPeekClose` stops only that notebook's session. `:IpynbPeekCloseAll` stops all of them.
+- With `start_on_run = true`, a run in a notebook without a session starts its own.
+- With a fixed `port`, the first session uses `port`, the next ones `port + 1`, `port + 2` and so on. Over SSH, forward each of them.
+- With `browser = "app"`, each notebook gets its own window.
+- While more than one runs, messages from a session start with the notebook's file name.
+- The statusline shows the kernel of the notebook in its window. Other windows show the notebook used last.
 
 ### HTML in markdown cells
 
