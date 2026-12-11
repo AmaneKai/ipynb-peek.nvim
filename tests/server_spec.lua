@@ -16,6 +16,11 @@ describe("server.command", function()
     assert.are.same({ "py", "-u", "/s.py", "--line-sync" }, cmd)
   end)
 
+  it("passes --live-outputs when live_outputs is set", function()
+    local cmd = server.command("py", { server_script = "/s.py", live_outputs = true })
+    assert.are.same({ "py", "-u", "/s.py", "--live-outputs" }, cmd)
+  end)
+
   it("passes a fixed port and rejects invalid ones", function()
     local cmd = server.command("py", { server_script = "/s.py", port = 8899 })
     assert.are.same({ "py", "-u", "/s.py", "--port", "8899" }, cmd)

@@ -38,6 +38,9 @@ function M.command(python, opts)
   if opts.preview_apps then
     cmd[#cmd + 1] = "--preview-apps"
   end
+  if opts.live_outputs then
+    cmd[#cmd + 1] = "--live-outputs"
+  end
   local port = opts.port
   if port == nil or port == 0 then
     return cmd
@@ -120,7 +123,8 @@ function M.start(opts)
 
   local stdout_partial = ""
   local started_job_id
-  started_job_id = vim.fn.jobstart(cmd, {
+  -- jobstart throws instead of returning <= 0 when the executable cannot run
+  local spawned, result = pcall(vim.fn.jobstart, cmd, {
     stdout_buffered = false,
     on_stdout = function(_, data)
       if job_id ~= started_job_id then
@@ -169,6 +173,13 @@ function M.start(opts)
       end
     end,
   })
+  if not spawned then
+    M.error = "failed to start Python preview server (" .. tostring(result) .. ")"
+    M.port = nil
+    M.token = nil
+    return false
+  end
+  started_job_id = result
   if started_job_id <= 0 then
     M.error = "failed to start Python preview server (jobstart returned " .. started_job_id .. ")"
     M.port = nil

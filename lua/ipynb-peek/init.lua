@@ -12,6 +12,7 @@ local runtime = require("ipynb-peek.runtime")
 local textobjects = require("ipynb-peek.textobjects")
 local float = require("ipynb-peek.float")
 local theme = require("ipynb-peek.theme")
+local output = require("ipynb-peek.output")
 
 local function plugin_root()
   local source = debug.getinfo(1, "S").source
@@ -32,6 +33,11 @@ M.config = {
   line_sync = "off",
   sync_debounce_ms = 150,
   startup_timeout_ms = 10000,
+  --- Run commands with no session running start one without a preview, then run.
+  start_on_run = false,
+  --- Run-and-advance on the last cell appends an empty code cell and moves
+  --- into it, unless the last cell is itself empty.
+  new_cell_on_advance = false,
   inline_status = true,
   --- "auto": the page follows the browser's light/dark setting; "nvim": it takes
   --- its colors from the colorscheme and follows :colorscheme changes.
@@ -60,6 +66,7 @@ M.config = {
   port = nil,
   keymaps = {
     open = "<leader>jo",
+    start = false,
     close = "<leader>jc",
     run_cell = "<leader>jr",
     run_cell_advance = "<leader>jn",
@@ -73,12 +80,51 @@ M.config = {
     next_cell = "<leader>jj",
     prev_cell = "<leader>jk",
     goto_cell = "<leader>jg",
+    toggle_output = false,
+    open_output = false,
   },
   text_objects = {},
   --- Markdown cells as markdown in the buffer (needs the python and markdown parsers).
   markdown = {
     enable = false,
     conceal_prefix = true,
+  },
+  --- Cell outputs as virtual lines under each code cell, saved ones included.
+  --- Images and HTML show as one-line stand-ins for the preview.
+  output = {
+    enable = false,
+    --- Rows an output block takes at most; one "... N more lines" row stands
+    --- for the rest, which opens in full with :IpynbPeekOutputOpen.
+    max_lines = 12,
+    --- "inline" draws PNG images in the block in kitty or ghostty (tmux too),
+    --- through snacks.nvim; elsewhere they keep the "placeholder" line.
+    images = "placeholder",
+    --- Rows an inline image takes at most; image rows do not count toward
+    --- max_lines.
+    image_lines = 20,
+    --- Drawn before every row of a block.
+    gutter = "│ ",
+    --- false, or function(width, info) giving a row drawn above each block:
+    --- a string or a list of { text, hl_group } chunks, nil for none. {width}
+    --- is the window's text width; {info} has cell (1-based), execution_count
+    --- (nil when unknown) and running. The row is not counted in max_lines.
+    header = false,
+    --- Pads every row to the window's text width and draws
+    --- IpynbPeekOutputBlock over the block, so a background set on that group
+    --- shows as a solid band.
+    fill = false,
+    --- Blank rows between a cell's last line and its block, each the block's
+    --- full width in IpynbPeekOutputGap, so a background set on that group
+    --- shows as a solid row.
+    gap = 0,
+    --- false, a { text, hl_group } chunk, or function(info) giving one or nil:
+    --- the chunk ends every row of a block in the window's last text column.
+    --- {info} has bufnr, cell (1-based) and row, the 1-based line the block
+    --- hangs under. require("ipynb-peek.output").restyle(bufnr) asks again.
+    edge = false,
+    --- Columns left free at the right of every block, e.g. for a scrollbar in
+    --- the window's last column.
+    margin = 0,
   },
 }
 
@@ -90,6 +136,9 @@ function M.setup(opts)
   opts = opts or {}
   if type(opts.markdown) == "boolean" then
     opts = vim.tbl_extend("force", opts, { markdown = { enable = opts.markdown } })
+  end
+  if type(opts.output) == "boolean" then
+    opts = vim.tbl_extend("force", opts, { output = { enable = opts.output } })
   end
   M.config = vim.tbl_deep_extend("force", M.config, opts)
   local colors, bad = theme.clean(M.config.theme_colors)
@@ -104,6 +153,7 @@ function M.setup(opts)
   if M.config.markdown and M.config.markdown.enable then
     require("ipynb-peek.markdown").setup(M.config.markdown)
   end
+  output.setup(M.config.output, M.config.keymaps.open_output or nil)
 end
 
 vim.api.nvim_create_autocmd("VimLeavePre", {
@@ -122,6 +172,13 @@ local function is_session_buf_live(bufnr)
   return session.is_active() and session.bufnr == bufnr and vim.api.nvim_buf_is_valid(bufnr)
 end
 
+-- run requests made while the session starts, sent behind its first render
+local ready_queue = {}
+local startup_rendered = false
+
+--- The first render of a session sends the queued runs after it: it sets the
+--- kernel's working directory, and a render reaching the server after a run
+--- resets the running cell.
 local function schedule_render(bufnr, delay)
   client.debounce("render", delay == nil and M.config.debounce_ms or delay, function()
     if not is_session_buf_live(bufnr) then
@@ -135,6 +192,14 @@ local function schedule_render(bufnr, delay)
         vim.notify("[ipynb-peek] render error: " .. tostring(decoded.error), vim.log.levels.ERROR)
       end
     end)
+    if not startup_rendered then
+      startup_rendered = true
+      local queued = ready_queue
+      ready_queue = {}
+      for _, fn in ipairs(queued) do
+        fn()
+      end
+    end
   end)
 end
 
@@ -204,12 +269,15 @@ end
 
 local function require_server_ready()
   if session.state == "idle" then
-    vim.notify("[ipynb-peek] no notebook preview is open", vim.log.levels.WARN)
+    vim.notify(
+      "[ipynb-peek] no notebook session is running - :IpynbPeekStart or :IpynbPeekOpen first",
+      vim.log.levels.WARN
+    )
     return false
   end
   if session.bufnr ~= vim.api.nvim_get_current_buf() then
     vim.notify(
-      "[ipynb-peek] this command belongs to the notebook with the active preview",
+      "[ipynb-peek] this command belongs to the notebook with the running session",
       vim.log.levels.WARN
     )
     return false
@@ -221,6 +289,50 @@ local function require_server_ready()
   return true
 end
 
+local preview_on_ready = false
+local preview_open = false
+local start_session
+
+--- Calls `fn` now when the current notebook's server is ready and has had its
+--- first render, or queues it until then (starting the server first with
+--- `start_on_run`). False when the request was refused, with the reason notified.
+local function with_server(fn)
+  local bufnr = vim.api.nvim_get_current_buf()
+  if session.owns(bufnr) and not startup_rendered then
+    table.insert(ready_queue, fn)
+    return true
+  end
+  if session.state == "idle" and M.config.start_on_run then
+    if not start_session(bufnr) then
+      return false
+    end
+    vim.notify("[ipynb-peek] starting the kernel…", vim.log.levels.INFO)
+    table.insert(ready_queue, fn)
+    return true
+  end
+  if not require_server_ready() then
+    return false
+  end
+  fn()
+  return true
+end
+
+--- Moves to the cell after `index`. On the last cell `new_cell_on_advance`
+--- appends an empty code cell first. The separator line goes in even after a
+--- trailing blank, so the last cell's source stays as it was.
+local function advance_from(win, bufnr, parsed, lines, index)
+  if not cells.cell_after(parsed, index) then
+    if not M.config.new_cell_on_advance or not vim.bo[bufnr].modifiable then
+      return
+    end
+    if cells.source_from_lines(lines, parsed[index + 1]):match("^%s*$") then
+      return
+    end
+    vim.api.nvim_buf_set_lines(bufnr, #lines, #lines, false, { "", "# %%", "" })
+  end
+  cells.jump_to_cell_in_window(win, bufnr, index + 1, 1, false)
+end
+
 function M.run_cell(advance)
   local bufnr = vim.api.nvim_get_current_buf()
   local win = vim.api.nvim_get_current_win()
@@ -229,12 +341,10 @@ function M.run_cell(advance)
   local index, cell = cells.cell_index_at(parsed, line)
   -- stepping over a markdown or raw cell runs nothing, so it needs no server
   if advance and cell and cell.cell_type ~= "code" then
-    if cells.cell_after(parsed, index) then
-      cells.jump_to_cell_in_window(win, bufnr, index + 1, 1, false)
-    end
+    advance_from(win, bufnr, parsed, lines, index)
     return
   end
-  if not require_server_ready() or warn_if_unparseable(parsed) then
+  if warn_if_unparseable(parsed) then
     return
   end
   if index == nil then
@@ -246,13 +356,15 @@ function M.run_cell(advance)
     return
   end
   local source = cells.source_from_lines(lines, cell)
-  client.request("execute", { index = index, code = source }, function(decoded)
-    if not decoded.ok then
-      vim.notify("[ipynb-peek] execute error: " .. tostring(decoded.error), vim.log.levels.ERROR)
-    end
+  local accepted = with_server(function()
+    client.request("execute", { index = index, code = source }, function(decoded)
+      if not decoded.ok then
+        vim.notify("[ipynb-peek] execute error: " .. tostring(decoded.error), vim.log.levels.ERROR)
+      end
+    end)
   end)
-  if advance and cells.cell_after(parsed, index) then
-    cells.jump_to_cell_in_window(win, bufnr, index + 1, 1, false)
+  if accepted and advance then
+    advance_from(win, bufnr, parsed, lines, index)
   end
 end
 
@@ -418,9 +530,6 @@ local function run_indices(bufnr, indices, label)
 end
 
 function M.run_all()
-  if not require_server_ready() then
-    return
-  end
   local bufnr = vim.api.nvim_get_current_buf()
   local parsed = cells.parse(bufnr)
   if warn_if_unparseable(parsed) then
@@ -432,7 +541,9 @@ function M.run_all()
       table.insert(indices, position - 1)
     end
   end
-  run_indices(bufnr, indices, "run all")
+  with_server(function()
+    run_indices(bufnr, indices, "run all")
+  end)
 end
 
 local function current_code_cell_index(bufnr)
@@ -454,21 +565,20 @@ local function current_code_cell_index(bufnr)
 end
 
 local function run_dag_slice(kind, label)
-  if not require_server_ready() then
-    return
-  end
   local bufnr = vim.api.nvim_get_current_buf()
   local index = current_code_cell_index(bufnr)
   if index == nil then
     return
   end
-  sync_now(bufnr)
-  client.request("dag_query", { kind = kind, index = index }, function(decoded)
-    if not decoded.ok then
-      vim.notify("[ipynb-peek] " .. label .. ": " .. tostring(decoded.error), vim.log.levels.ERROR)
-      return
-    end
-    run_indices(bufnr, decoded.indices or {}, label)
+  with_server(function()
+    sync_now(bufnr)
+    client.request("dag_query", { kind = kind, index = index }, function(decoded)
+      if not decoded.ok then
+        vim.notify("[ipynb-peek] " .. label .. ": " .. tostring(decoded.error), vim.log.levels.ERROR)
+        return
+      end
+      run_indices(bufnr, decoded.indices or {}, label)
+    end)
   end)
 end
 
@@ -603,6 +713,16 @@ function M.audit()
       end,
     })
   end)
+end
+
+--- Shows the output block of the current notebook "on", "off" or, with
+--- "toggle" or nil, the other way.
+function M.set_output(mode)
+  output.set(vim.api.nvim_get_current_buf(), mode)
+end
+
+function M.open_output()
+  output.open(vim.api.nvim_get_current_buf(), vim.api.nvim_win_get_cursor(0)[1])
 end
 
 function M.outline()
@@ -920,8 +1040,12 @@ local function handle_event(bufnr, decoded)
     runtime.set_stale(decoded.stale or {})
     refresh_all_statuses(bufnr)
   elseif etype == "cell_status" and type(decoded.index) == "number" then
+    local was_busy = runtime.is_busy(decoded.index)
     runtime.set_cell(decoded)
     apply_cell_status(bufnr, decoded)
+    if runtime.is_busy(decoded.index) ~= was_busy then
+      output.running_changed(bufnr)
+    end
     local waiter = run_all_waiters[decoded.index]
     if waiter and decoded.status == "idle" then
       run_all_waiters[decoded.index] = nil
@@ -930,6 +1054,7 @@ local function handle_event(bufnr, decoded)
   elseif etype == "cells_status" and type(decoded.cells) == "table" then
     runtime.set_all(decoded.cells)
     apply_cells_status(bufnr, decoded.cells)
+    output.running_changed(bufnr)
   end
 end
 
@@ -951,11 +1076,17 @@ local KEYMAP_ACTIONS = {
     end,
     desc = "ipynb-peek: open preview",
   },
+  start = {
+    fn = function()
+      M.start()
+    end,
+    desc = "ipynb-peek: start kernel session without preview",
+  },
   close = {
     fn = function()
       M.close()
     end,
-    desc = "ipynb-peek: close preview",
+    desc = "ipynb-peek: stop kernel session and close preview",
   },
   run_cell = { fn = M.run_cell, desc = "ipynb-peek: run cell" },
   run_cell_advance = { fn = M.run_cell_and_advance, desc = "ipynb-peek: run cell and advance" },
@@ -969,6 +1100,13 @@ local KEYMAP_ACTIONS = {
   next_cell = { fn = M.jump_to_next_cell, desc = "ipynb-peek: jump to next code cell" },
   prev_cell = { fn = M.jump_to_previous_cell, desc = "ipynb-peek: jump to previous code cell" },
   goto_cell = { fn = M.jump_to_cell, desc = "ipynb-peek: jump to cell number" },
+  toggle_output = {
+    fn = function()
+      M.set_output("toggle")
+    end,
+    desc = "ipynb-peek: toggle cell outputs",
+  },
+  open_output = { fn = M.open_output, desc = "ipynb-peek: open full cell output" },
 }
 
 local function apply_keymaps(bufnr)
@@ -1048,29 +1186,17 @@ local function register_session_autocmds(bufnr)
   })
 end
 
-function M.open()
-  local bufnr = vim.api.nvim_get_current_buf()
+--- Starts the server for `bufnr`; the kernel follows on the first run. False
+--- when nothing was started, plus "same-buffer" or "other-buffer" when a session
+--- already exists.
+function start_session(bufnr)
   if not vim.api.nvim_buf_get_name(bufnr):match("%.ipynb$") then
     vim.notify("[ipynb-peek] the current buffer is not an .ipynb notebook", vim.log.levels.ERROR)
-    return
+    return false
   end
   local id, reason = session.begin(bufnr)
   if not id then
-    if reason == "same-buffer" and M.config.browser == "app" and server.ready then
-      -- brings back a closed preview window; an open one is left as is
-      browser.open(server.url, "app", M.config)
-    elseif reason == "same-buffer" then
-      vim.notify(
-        "[ipynb-peek] preview already open for this notebook - :IpynbPeekClose first",
-        vim.log.levels.WARN
-      )
-    else
-      vim.notify(
-        "[ipynb-peek] a preview is already open for another notebook - :IpynbPeekClose first",
-        vim.log.levels.ERROR
-      )
-    end
-    return
+    return false, reason
   end
   runtime.reset()
 
@@ -1092,7 +1218,11 @@ function M.open()
     if M.config.theme == "nvim" then
       send_theme()
     end
-    browser.open(server.url, M.config.browser, M.config)
+    if preview_on_ready then
+      preview_on_ready = false
+      preview_open = true
+      browser.open(server.url, M.config.browser, M.config)
+    end
     warn_if_unparseable(cells.parse(bufnr))
     schedule_render(bufnr, 0)
     -- with line sync the page lands on the cursor line before the cursor first moves
@@ -1107,6 +1237,7 @@ function M.open()
     preview_html = M.config.preview_html,
     line_sync = sync_mode() ~= "off",
     preview_apps = M.config.preview_apps,
+    live_outputs = M.config.output.enable,
     port = M.config.port,
     on_ready = on_ready,
     on_event = function(event)
@@ -1128,7 +1259,7 @@ function M.open()
   })
   if started == false then
     fail_open(tostring(server.error))
-    return
+    return false
   end
 
   stop_startup_timer()
@@ -1144,16 +1275,68 @@ function M.open()
     end
     vim.schedule(function()
       if not stale() and not session.is_active() then
-        fail_open("preview server timed out after " .. M.config.startup_timeout_ms .. "ms")
+        fail_open("server timed out after " .. M.config.startup_timeout_ms .. "ms")
       end
     end)
   end)
 
   register_session_autocmds(bufnr)
   apply_keymaps(bufnr)
+  return true
+end
+
+--- Opens the preview, starting the session first when none is running.
+function M.open()
+  local bufnr = vim.api.nvim_get_current_buf()
+  if session.owns(bufnr) then
+    if preview_on_ready or (preview_open and M.config.browser ~= "app") then
+      vim.notify(
+        "[ipynb-peek] preview already open for this notebook - :IpynbPeekClose first",
+        vim.log.levels.WARN
+      )
+    elseif session.is_active() then
+      -- with browser = "app" this brings back a closed preview window
+      preview_open = true
+      browser.open(server.url, M.config.browser, M.config)
+    else
+      preview_on_ready = true
+    end
+    return
+  end
+  local started, reason = start_session(bufnr)
+  if started then
+    preview_on_ready = true
+  elseif reason == "other-buffer" then
+    vim.notify(
+      "[ipynb-peek] a preview is already open for another notebook - :IpynbPeekClose first",
+      vim.log.levels.ERROR
+    )
+  end
+end
+
+--- Starts the session without a preview; M.open() adds one later.
+function M.start()
+  local bufnr = vim.api.nvim_get_current_buf()
+  if session.owns(bufnr) then
+    vim.notify("[ipynb-peek] the session for this notebook is already running", vim.log.levels.INFO)
+    return
+  end
+  local started, reason = start_session(bufnr)
+  if started then
+    vim.notify("[ipynb-peek] starting the session…", vim.log.levels.INFO)
+  elseif reason == "other-buffer" then
+    vim.notify(
+      "[ipynb-peek] a session is already running for another notebook - :IpynbPeekClose first",
+      vim.log.levels.ERROR
+    )
+  end
 end
 
 function M.close()
+  ready_queue = {}
+  startup_rendered = false
+  preview_on_ready = false
+  preview_open = false
   cancel_run_all()
   stop_startup_timer()
   client.cancel_debounced()
@@ -1166,9 +1349,13 @@ function M.close()
   end
   cells.invalidate(bufnr)
   runtime.reset()
+  if bufnr then
+    output.running_changed(bufnr)
+  end
 end
 
 vim.api.nvim_create_user_command("IpynbPeekOpen", M.open, {})
+vim.api.nvim_create_user_command("IpynbPeekStart", M.start, {})
 vim.api.nvim_create_user_command("IpynbPeekClose", M.close, {})
 vim.api.nvim_create_user_command("IpynbPeekRunCell", function()
   M.run_cell()
@@ -1184,6 +1371,15 @@ vim.api.nvim_create_user_command("IpynbPeekInterruptKernel", M.interrupt_kernel,
 vim.api.nvim_create_user_command("IpynbPeekNextCodeCell", M.jump_to_next_cell, {})
 vim.api.nvim_create_user_command("IpynbPeekPreviousCodeCell", M.jump_to_previous_cell, {})
 vim.api.nvim_create_user_command("IpynbPeekOutline", M.outline, {})
+vim.api.nvim_create_user_command("IpynbPeekOutput", function(opts)
+  M.set_output(opts.args)
+end, {
+  nargs = "?",
+  complete = function()
+    return { "on", "off", "toggle" }
+  end,
+})
+vim.api.nvim_create_user_command("IpynbPeekOutputOpen", M.open_output, {})
 vim.api.nvim_create_user_command("IpynbPeekVariables", M.variables, {})
 vim.api.nvim_create_user_command("IpynbPeekSelectKernel", M.select_kernel, {})
 vim.api.nvim_create_user_command("IpynbPeekExport", function(opts)

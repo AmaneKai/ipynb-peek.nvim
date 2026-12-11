@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import copy
 import http.client
 import json
 import os
@@ -319,6 +320,56 @@ class TestHTTPAndSecurity(unittest.TestCase):
                 {"parent_header": {"msg_id": "p"}, "msg_type": "status", "content": {"execution_state": state}}
             )
         self.assertLess(self.session.cells[0]["duration_ms"], 1000)
+
+
+class TestLiveOutputs(unittest.TestCase):
+    """cell_outputs reach Neovim while a cell runs only with live_outputs on."""
+
+    def setUp(self):
+        # Outputs are mutated in place, so keep each event as it was sent.
+        self.events: list[dict] = []
+        self.session = server.NotebookSession(
+            emit_fn=lambda e: self.events.append(copy.deepcopy(e))
+        )
+        self.now = 0.0
+        self.session._clock = lambda: self.now
+        self.session.cmd_render({"cells": [{"cell_type": "code", "source": "a"}]})
+
+    def tearDown(self):
+        self.session.close()
+
+    def _iopub(self, msg_type: str, **content):
+        self.session._handle_iopub_msg(
+            {"parent_header": {"msg_id": "m1"}, "msg_type": msg_type, "content": content}
+        )
+
+    def _run_printing(self, lines: int) -> list[list[dict]]:
+        """Runs a cell printing {lines} lines a tick apart; the cell_outputs sent before idle."""
+        self.session._running_msgs["m1"] = {"index": 0, "code_hash": "h", "start_time": 0.0}
+        self._iopub("status", execution_state="busy")
+        self._iopub("execute_input", execution_count=1)
+        for i in range(lines):
+            self._iopub("stream", name="stdout", text=f"{i}\n")
+            self.now += server.LIVE_OUTPUTS_INTERVAL * 0.6
+            self.session._flush_live_outputs()
+        running = self._reported()
+        self._iopub("status", execution_state="idle")
+        return running
+
+    def _reported(self) -> list[dict]:
+        return [e for e in self.events if e.get("type") == "cell_outputs"]
+
+    def test_off_by_default_reports_once_at_idle(self):
+        self.assertEqual(self._run_printing(4), [])
+        reported = self._reported()
+        self.assertEqual(len(reported), 1)
+        self.assertEqual(reported[0]["outputs"][0]["text"], "0\n1\n2\n3\n")
+
+    def test_reports_while_running_coalesced_per_interval(self):
+        self.session.live_outputs = True
+        running = self._run_printing(4)
+        self.assertEqual([e["outputs"][0]["text"] for e in running], ["0\n1\n", "0\n1\n2\n3\n"])
+        self.assertEqual(self._reported()[-1]["outputs"][0]["text"], "0\n1\n2\n3\n")
 
 
 class TestStdioProtocol(unittest.TestCase):

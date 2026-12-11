@@ -350,3 +350,66 @@ describe("ipynb files that cannot be read as notebooks", function()
     end)
   end
 end)
+
+describe("ipynb matching buffer cells to stored ones", function()
+  -- Buffer lines:
+  -- 1 "# %%" 2 "df.head()"        3 ""
+  -- 4 "# %%" 5 "df = df.dropna()" 6 ""
+  -- 7 "# %%" 8 "df.head()"
+  local nb
+
+  local function code(id, source)
+    local out = { output_type = "stream", name = "stdout", text = { "OUT-" .. id } }
+    return { id = id, cell_type = "code", metadata = vim.empty_dict(), execution_count = 1, outputs = { out }, source = { source } }
+  end
+
+  before_each(function()
+    nb = { cells = { code("A", "df.head()"), code("B", "df = df.dropna()"), code("C", "df.head()") } }
+  end)
+
+  --- Each expected cell is { id, output }; id = false asks for a new id.
+  local function assert_saved(saved, expected)
+    assert.are.equal(#expected, #saved)
+    for i, want in ipairs(expected) do
+      local got = saved[i]
+      if want[1] then
+        assert.are.equal(want[1], got.id, "id of cell " .. i)
+      else
+        assert.is_nil(({ A = true, B = true, C = true })[got.id], "id of cell " .. i)
+      end
+      local texts = {}
+      for j, out in ipairs(got.outputs) do
+        texts[j] = table.concat(out.text)
+      end
+      assert.are.same(want[2] and { want[2] } or {}, texts, "outputs of cell " .. i)
+    end
+  end
+
+  local function from_lines(lines)
+    local _, state = ipynb.to_lines(nb)
+    return ipynb.from_lines(lines, state).cells
+  end
+
+  it("keeps the second of two identical cells when the first is deleted", function()
+    assert_saved(from_lines({ "# %%", "df = df.dropna()", "", "# %%", "df.head()" }), { { "B", "OUT-B" }, { "C", "OUT-C" } })
+  end)
+
+  it("keeps an edited cell's entry when a cell is inserted above it", function()
+    assert_saved(
+      from_lines({ "# %%", "x = 0", "", "# %%", "df.head(3)", "", "# %%", "df = df.dropna()", "", "# %%", "df.head()" }),
+      { { false }, { "A", "OUT-A" }, { "B", "OUT-B" }, { "C", "OUT-C" } }
+    )
+  end)
+
+  it("saves a report on the cell it ran, after a cell was inserted above", function()
+    local bufnr = vim.api.nvim_create_buf(false, true)
+    local lines, state = ipynb.to_lines(nb)
+    vim.api.nvim_buf_set_lines(bufnr, 0, -1, false, lines)
+    vim.b[bufnr].ipynb_state = state
+    vim.api.nvim_buf_set_lines(bufnr, 0, 0, false, { "# %%", "import pandas as pd", "" })
+    -- the dropna cell, now the third one
+    ipynb.update_cell_outputs(bufnr, 2, 2, { { output_type = "stream", name = "stdout", text = "NEW\n" } })
+    local saved = vim.json.decode(ipynb.buffer_to_json(bufnr)).cells
+    assert_saved(saved, { { false }, { "A", "OUT-A" }, { "B", "NEW\n" }, { "C", "OUT-C" } })
+  end)
+end)

@@ -73,6 +73,11 @@ local function match_marker(line)
   return line:match("^# ?%%%%(%s.*)$")
 end
 
+--- Whether {line} is a cell marker.
+function M.is_marker(line)
+  return type(line) == "string" and match_marker(line) ~= nil
+end
+
 --- Pure line-array parser (no buffer required). Returns an array of
 --- { start_line, end_line, cell_type, tags, editable, deletable } (1-based inclusive).
 function M.parse_lines(lines)
@@ -199,6 +204,44 @@ function M.place_line(win, bufnr, cell_index, line, tail, ratio)
     end
   end)
   return row
+end
+
+--- 1-based row the code of {cell} ends on, given all buffer {lines}: its last
+--- non-blank body row, or its last row when the body is blank. A {hold} row
+--- below that and inside the cell, the row being typed, ends it instead.
+function M.code_end(lines, cell, hold)
+  local last = cell.end_line
+  for row = cell.end_line, cell.start_line + 1, -1 do
+    if lines[row]:find("%S") then
+      last = row
+      break
+    end
+  end
+  if hold and hold > last and hold <= cell.end_line then
+    return hold
+  end
+  return last
+end
+
+--- 1-based cursor row when {bufnr} is the current buffer, Insert mode is on
+--- and the row is blank, else nil: the row code_end holds. A row with text
+--- needs no hold, the code ends on or below it anyway. {insert}, when given,
+--- replaces the mode check, which reads wrong inside InsertEnter and
+--- InsertLeave.
+function M.held_row(bufnr, insert)
+  if bufnr ~= vim.api.nvim_get_current_buf() then
+    return nil
+  end
+  if insert == nil then
+    local mode = vim.api.nvim_get_mode().mode
+    insert = mode:find("^[iR]") ~= nil or mode == "niI" or mode == "niR" or mode == "niV"
+  end
+  if not insert then
+    return nil
+  end
+  local row = vim.api.nvim_win_get_cursor(0)[1]
+  local line = vim.api.nvim_buf_get_lines(bufnr, row - 1, row, false)[1]
+  return line and not line:find("%S") and row or nil
 end
 
 function M.cell_after(parsed, index)

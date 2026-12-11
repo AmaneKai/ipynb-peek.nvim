@@ -50,12 +50,16 @@ Neovim starts one Python process, the server. The server sends HTML to your brow
 | **Preview** | | |
 | `:IpynbPeekOpen` | `<leader>jo` | Start the server and open the preview |
 | `:IpynbPeekClose` | `<leader>jc` | Stop the server and the kernel |
+| `:IpynbPeekStart` | | Start the kernel without the preview |
 | **Run** | | |
 | `:IpynbPeekRunCell` | `<leader>jr` | Run the current cell |
 | `:IpynbPeekRunCellAndAdvance` | `<leader>jn` | Run the current cell and go to the next cell |
 | `:IpynbPeekRunAll` | `<leader>jR` | Run all code cells, except cells tagged `skip-run-all` |
 | `:IpynbPeekRunAffected` | `<leader>ja` | Run the current cell and all cells that depend on it |
 | `:IpynbPeekRunSlice` | `<leader>js` | Run the current cell and only the cells that it needs |
+| **Outputs** | | |
+| `:IpynbPeekOutput [on\|off\|toggle]` | | Show cell outputs in the buffer |
+| `:IpynbPeekOutputOpen` | | Open the full output of the current cell |
 | **Inspect** | | |
 | `:IpynbPeekDeps` | `<leader>jd` | Show what the cell needs and what uses it |
 | `:IpynbPeekAudit` | `<leader>jA` | Find problems that can change results on a new run |
@@ -106,6 +110,20 @@ require("ipynb-peek").setup({
   sync_debounce_ms = 150,
   startup_timeout_ms = 10000,
   line_sync = "off",         -- "off", "forward" or "both" (see Scroll sync)
+  start_on_run = false,      -- a run with no session starts the kernel without the preview
+  new_cell_on_advance = false, -- run and advance on the last cell adds a new code cell
+  output = {
+    enable = false,          -- show outputs under code cells (see Outputs in Neovim)
+    max_lines = 12,          -- rows per output block
+    images = "placeholder",  -- "inline" draws PNG images in kitty or ghostty
+    image_lines = 20,        -- rows an inline image takes at most
+    gutter = "│ ",           -- text before every output row
+    header = false,          -- function(width, info) for a row above each block
+    fill = false,            -- pad rows to the full width
+    gap = 0,                 -- blank rows between a cell and its outputs
+    edge = false,            -- text at the right end of every output row
+    margin = 0,              -- columns left free at the right
+  },
   keymaps = {
     open = "<leader>jo",
     close = "<leader>jc",
@@ -121,6 +139,9 @@ require("ipynb-peek").setup({
     next_cell = "<leader>jj",
     prev_cell = "<leader>jk",
     goto_cell = "<leader>jg",
+    start = false,           -- these three have no key by default
+    toggle_output = false,
+    open_output = false,
   },
 })
 ```
@@ -162,6 +183,16 @@ By default the preview follows the browser's light or dark setting. With `theme 
 theme = "nvim",
 theme_colors = { bg = "#0b0e12", light = { accent = "#005f87" } },
 ```
+
+### Outputs in Neovim
+
+With `output = true`, each code cell shows its outputs below it as virtual lines, saved outputs included, and they update while the cell runs. A block shows at most `max_lines` rows. A last "... N more lines" row stands for the rest, and `:IpynbPeekOutputOpen` opens the full output in a split.
+
+Images and HTML show as one-line placeholders. With `images = "inline"`, PNG images are drawn in the block in kitty or ghostty, also inside tmux. This needs [snacks.nvim](https://github.com/folke/snacks.nvim).
+
+`:IpynbPeekOutput` turns the blocks on or off for the current buffer. Without `output.enable` in `setup()`, outputs then appear when a cell finishes, not while it runs.
+
+With `start_on_run = true`, a run command starts the kernel when no session is running, without opening the preview. `:IpynbPeekOpen` opens it later.
 
 ### Markdown cells in Neovim
 

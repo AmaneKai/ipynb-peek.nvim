@@ -15,7 +15,13 @@ local server_stub = {
   stop = function() end,
 }
 package.loaded["ipynb-peek.server"] = server_stub
-package.loaded["ipynb-peek.browser"] = { open = function() end, close = function() end }
+local browser_calls = {}
+package.loaded["ipynb-peek.browser"] = {
+  open = function(url, mode)
+    table.insert(browser_calls, { url, mode })
+  end,
+  close = function() end,
+}
 package.loaded["ipynb-peek.client"] = {
   request = function(cmd, fields, cb)
     table.insert(requests, { cmd = cmd, fields = fields, cb = cb })
@@ -348,5 +354,110 @@ describe("line_sync", function()
     assert.are.equal(bufnr, vim.api.nvim_get_current_buf())
     assert.are.equal(2, vim.api.nvim_win_get_cursor(0)[1])
     assert.are.same({ bufnr = bufnr, cell = 1, line = 2 }, fired[1])
+  end)
+end)
+
+describe("M.start and start_on_run", function()
+  local orig_notify = vim.notify
+  local notifications
+
+  local function sent()
+    return vim.tbl_map(function(r)
+      return r.cmd
+    end, requests)
+  end
+
+  before_each(function()
+    M.close()
+    requests = {}
+    server_start_calls = 0
+    browser_calls = {}
+    notifications = {}
+    vim.notify = function(msg)
+      table.insert(notifications, msg)
+    end
+  end)
+
+  after_each(function()
+    vim.notify = orig_notify
+    M.close()
+    M.config.start_on_run = false
+  end)
+
+  it("starts a session without a preview and opens one on request", function()
+    make_buffer({ "# %%", "x = 1" }, vim.fn.tempname() .. ".ipynb")
+    M.start()
+    last_start_opts.on_ready()
+    assert.is_true(session.is_active())
+    assert.are.same({}, browser_calls)
+
+    requests = {}
+    vim.api.nvim_win_set_cursor(0, { 2, 0 })
+    M.run_cell()
+    assert.are.same({ "execute" }, sent())
+
+    M.open()
+    assert.are.same({ { server_stub.url, "default" } }, browser_calls)
+    M.open()
+    assert.are.equal(1, #browser_calls)
+    assert.are.equal(1, server_start_calls)
+  end)
+
+  it("starts the session on the first run and sends queued runs behind the render", function()
+    M.config.start_on_run = true
+    make_buffer({ "# %%", "x = 1", "# %%", "y = x + 1" }, vim.fn.tempname() .. ".ipynb")
+    vim.api.nvim_win_set_cursor(0, { 2, 0 })
+    M.run_cell_and_advance()
+    M.run_cell()
+    assert.are.equal(1, server_start_calls)
+    assert.are.same({}, requests)
+
+    last_start_opts.on_ready()
+    assert.are.same({ "render", "execute", "execute" }, sent())
+    assert.are.same({ 0, "x = 1" }, { requests[2].fields.index, requests[2].fields.code })
+    assert.are.same({ 1, "y = x + 1" }, { requests[3].fields.index, requests[3].fields.code })
+    assert.are.same({}, browser_calls)
+  end)
+
+  it("holds a run made before the startup render until the render has gone out", function()
+    local client = package.loaded["ipynb-peek.client"]
+    local debounce, render = client.debounce, nil
+    client.debounce = function(_, _, callback)
+      render = callback
+    end
+    make_buffer({ "# %%", "x = 1" }, vim.fn.tempname() .. ".ipynb")
+    M.open()
+    last_start_opts.on_ready()
+    vim.api.nvim_win_set_cursor(0, { 2, 0 })
+    M.run_cell()
+    client.debounce = debounce
+    assert.are.same({}, sent())
+    render()
+    assert.are.same({ "render", "execute" }, sent())
+  end)
+end)
+
+describe("new_cell_on_advance", function()
+  before_each(function()
+    M.config.new_cell_on_advance = true
+  end)
+
+  after_each(function()
+    M.config.new_cell_on_advance = false
+    M.close()
+  end)
+
+  it("appends a code cell after the last one and moves into it", function()
+    local bufnr = make_buffer({ "# %%", "x = 1", "# %%", "y = 2" }, vim.fn.tempname() .. ".ipynb")
+    M.open()
+    last_start_opts.on_ready()
+    vim.api.nvim_win_set_cursor(0, { 4, 0 })
+    M.run_cell_and_advance()
+    assert.are.same({ "# %%", "x = 1", "# %%", "y = 2", "", "# %%", "" }, vim.api.nvim_buf_get_lines(bufnr, 0, -1, false))
+    assert.are.equal(7, vim.api.nvim_win_get_cursor(0)[1])
+
+    -- the empty cell it landed on does not grow another one
+    M.run_cell_and_advance()
+    assert.are.equal(7, vim.api.nvim_buf_line_count(bufnr))
   end)
 end)

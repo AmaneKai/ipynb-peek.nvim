@@ -27,6 +27,12 @@ import dag
 import render
 
 MAX_POST_BYTES = 1_048_576
+# Seconds a cell's changed outputs wait before Neovim hears of them, so a fast
+# stream reaches the editor as a few events rather than one per chunk.
+LIVE_OUTPUTS_INTERVAL = 0.1
+# Every report carries all of a cell's outputs, so one that holds a lot is reported
+# less often, keeping each cell to about this many characters a second.
+LIVE_OUTPUTS_CHARS_PER_SECOND = 2_000_000
 _SAFE_FILENAME_RE = re.compile(r"[^A-Za-z0-9._-]")
 
 INSPECT_VARS_CODE = r"""
@@ -93,6 +99,18 @@ def _normalize_src(raw: Any) -> str:
     if isinstance(raw, list):
         return "".join(str(x) for x in raw)
     return str(raw) if isinstance(raw, str) else ""
+
+
+def _outputs_size(outputs: list[dict[str, Any]]) -> int:
+    size = 0
+    for out in outputs:
+        text = out.get("text")
+        if isinstance(text, str):
+            size += len(text)
+        data = out.get("data")
+        if isinstance(data, dict):
+            size += sum(len(v) for v in data.values() if isinstance(v, str))
+    return size
 
 
 def _make_cell(
@@ -243,6 +261,8 @@ class NotebookSession:
         self.line_sync: bool = False
         self.cursor: dict[str, Any] | None = None
         self.preview_apps: bool = False
+        # Report a running cell's outputs to Neovim as they arrive, not only when it ends.
+        self.live_outputs: bool = False
         self.theme_css: str = ""
 
         self.cells: list[dict[str, Any]] = []
@@ -267,6 +287,9 @@ class NotebookSession:
         # notebook from elsewhere cannot frame local services.
         self._live_outputs: dict[int, tuple[int, dict[str, Any]]] = {}
         self._live_seq = 0
+        # Cells whose outputs Neovim has not seen yet, with when to report them.
+        self._live_due: dict[int, float] = {}
+        self._clock = time.monotonic
         self._inspect_waiters: dict[str, tuple[threading.Event, list[str]]] = {}
 
         self._emit_fn = emit_fn or self._default_emit
@@ -425,6 +448,7 @@ class NotebookSession:
         self.cells = new_cells
         self.exec_state = new_exec
         self._live_outputs = {}
+        self._live_due.clear()
         self._recompute_dag()
 
     def cmd_render(self, msg: dict[str, Any]) -> dict[str, Any]:
@@ -498,6 +522,9 @@ class NotebookSession:
                 remapped_msgs[mid] = info
         self._running_msgs = remapped_msgs
         self._pending_clear = {old_to_new[i] for i in self._pending_clear if i in old_to_new}
+        self._live_due = {
+            old_to_new[i]: due for i, due in self._live_due.items() if i in old_to_new
+        }
 
     def cmd_cursor(self, msg: dict[str, Any]) -> dict[str, Any]:
         idx = _safe_int(msg.get("index"))
@@ -627,6 +654,8 @@ class NotebookSession:
             self._kc = self._km = None
             self._running_msgs.clear()
             self._pending_clear.clear()
+            # No idle event follows, so what Neovim has not seen yet goes out now.
+            self._report_live_outputs(list(self._live_due))
             self._display_outputs.clear()
             waiters = list(self._inspect_waiters.values())
             self._inspect_waiters.clear()
@@ -650,6 +679,10 @@ class NotebookSession:
             running = list(self._running_msgs.values())
             self._running_msgs.clear()
             self._pending_clear.clear()
+            # Running cells get their final report with the KernelDied error below.
+            dying = {info["index"] for info in running}
+            self._report_live_outputs([i for i in self._live_due if i not in dying])
+            self._live_due.clear()
             self._display_outputs.clear()
             waiters = list(self._inspect_waiters.values())
             self._inspect_waiters.clear()
@@ -710,8 +743,9 @@ class NotebookSession:
             kc, km = self._kc, self._km
             if kc is None:
                 break
+            due_in = self._flush_live_outputs()
             try:
-                msg = kc.get_iopub_msg(timeout=0.25)
+                msg = kc.get_iopub_msg(timeout=min(0.25, due_in))
             except queue.Empty:
                 if km is not None and not km.is_alive():
                     self._handle_kernel_death()
@@ -758,6 +792,40 @@ class NotebookSession:
             self.cells[idx]["outputs"] = []
             self._pending_clear.discard(idx)
 
+    def _emit_cell_outputs(self, idx: int) -> None:
+        cell = self.cells[idx]
+        self.emit(
+            {
+                "type": "cell_outputs",
+                "index": idx,
+                "execution_count": cell.get("execution_count"),
+                "outputs": list(cell["outputs"]),
+            }
+        )
+
+    def _queue_live_outputs(self, idx: int) -> None:
+        # The first change since the last report sets the time, so a burst coalesces.
+        if not self.live_outputs or idx in self._live_due:
+            return
+        size = _outputs_size(self.cells[idx]["outputs"])
+        delay = max(LIVE_OUTPUTS_INTERVAL, size / LIVE_OUTPUTS_CHARS_PER_SECOND)
+        self._live_due[idx] = self._clock() + delay
+
+    def _report_live_outputs(self, indices: list[int]) -> None:
+        for idx in indices:
+            del self._live_due[idx]
+            if 0 <= idx < len(self.cells):
+                self._emit_cell_outputs(idx)
+
+    def _flush_live_outputs(self) -> float:
+        """Report cells that are due and return the seconds until the next one is."""
+        if not self._live_due:
+            return math.inf
+        with self.lock:
+            now = self._clock()
+            self._report_live_outputs([i for i, due in self._live_due.items() if due <= now])
+            return min(self._live_due.values(), default=math.inf) - now
+
     def _on_iopub_status(
         self, parent_id: str, run_info: dict[str, Any], content: dict[str, Any]
     ) -> None:
@@ -771,6 +839,7 @@ class NotebookSession:
             cell["has_error"] = False
             cell["outputs"] = []
             cell["duration_ms"] = None
+            self._queue_live_outputs(idx)
             self.emit({"type": "cell_status", **self._cell_status_payload(idx)})
             self._broadcast_cell(idx)
             return
@@ -781,6 +850,7 @@ class NotebookSession:
         cell["duration_ms"] = int((time.monotonic() - run_info["start_time"]) * 1000)
         self._running_msgs.pop(parent_id, None)
         self._pending_clear.discard(idx)
+        self._live_due.pop(idx, None)
         ec = cell.get("execution_count")
         if ec is not None:
             self.exec_count_to_cell[int(ec)] = idx
@@ -790,11 +860,11 @@ class NotebookSession:
             "has_error": bool(cell.get("has_error", False)),
         }
         changed_stale = self._recompute_dag()
-        outputs_copy = list(cell["outputs"])
         status_payload = self._cell_status_payload(idx)
-        self.emit(
-            {"type": "cell_outputs", "index": idx, "execution_count": ec, "outputs": outputs_copy}
-        )
+        # Display handles it updated in other cells are done changing as well.
+        running = {info["index"] for info in self._running_msgs.values()}
+        self._report_live_outputs([i for i in self._live_due if i not in running])
+        self._emit_cell_outputs(idx)
         self.emit({"type": "cell_status", **status_payload})
         self._emit_dag_status()
         for cidx in changed_stale | {idx}:
@@ -814,6 +884,7 @@ class NotebookSession:
             outputs[-1]["text"] += text
         else:
             outputs.append({"output_type": "stream", "name": name, "text": text})
+        self._queue_live_outputs(idx)
         self._broadcast_cell(idx)
 
     def _on_iopub_rich(self, idx: int, msg_type: str, content: dict[str, Any]) -> None:
@@ -831,6 +902,7 @@ class NotebookSession:
         display_id = (content.get("transient") or {}).get("display_id")
         if isinstance(display_id, str):
             self._track_display_output(display_id, entry)
+        self._queue_live_outputs(idx)
         self._broadcast_cell(idx)
 
     def _track_live_output(self, entry: dict[str, Any]) -> None:
@@ -870,16 +942,11 @@ class NotebookSession:
             for out in hits:
                 out["data"] = content.get("data") or {}
                 out["metadata"] = content.get("metadata") or {}
-            # The running cell reports its outputs once it goes idle.
-            if idx != running_idx:
-                self.emit(
-                    {
-                        "type": "cell_outputs",
-                        "index": idx,
-                        "execution_count": cell.get("execution_count"),
-                        "outputs": list(cell["outputs"]),
-                    }
-                )
+            if self.live_outputs:
+                self._queue_live_outputs(idx)
+            elif idx != running_idx:
+                # The running cell reports its outputs once it goes idle.
+                self._emit_cell_outputs(idx)
             self._broadcast_cell(idx)
 
     def _on_iopub_error(self, idx: int, content: dict[str, Any]) -> None:
@@ -893,6 +960,7 @@ class NotebookSession:
                 "traceback": content.get("traceback") or [],
             }
         )
+        self._queue_live_outputs(idx)
         self._broadcast_cell(idx)
 
     def _handle_iopub_msg(self, msg: dict[str, Any]) -> None:
@@ -930,12 +998,14 @@ class NotebookSession:
                 if ec is not None:
                     self.cells[idx]["execution_count"] = ec
                     self.exec_count_to_cell[ec] = idx
+                    self._queue_live_outputs(idx)
                 self._broadcast_cell(idx)
             elif msg_type == "clear_output":
                 if content.get("wait"):
                     self._pending_clear.add(idx)
                 else:
                     self.cells[idx]["outputs"] = []
+                    self._queue_live_outputs(idx)
                     self._broadcast_cell(idx)
             elif msg_type == "stream":
                 self._on_iopub_stream(idx, content)
@@ -1364,12 +1434,18 @@ def main() -> int:
     parser.add_argument(
         "--line-sync", action="store_true", help="sync the preview with the cursor line"
     )
+    parser.add_argument(
+        "--live-outputs",
+        action="store_true",
+        help="report a running cell's outputs to Neovim while it runs",
+    )
     args = parser.parse_args()
 
     session = NotebookSession()
     session.preview_html = args.preview_html
     session.line_sync = args.line_sync
     session.preview_apps = args.preview_apps
+    session.live_outputs = args.live_outputs
     # A fixed port may still be held by the previous server while it shuts down.
     deadline = time.monotonic() + (1.5 if args.port else 0)
     while True:
