@@ -349,9 +349,14 @@ describe("M.open / M.close regressions", function()
     last_start_opts.on_ready()
     requests = {}
     M.run_all()
+    requests[#requests].cb({ ok = true })
     vim.api.nvim_buf_set_lines(bufnr, 0, 0, false, { "# %%", "0" })
     -- the server moved the running cell along with the sync
     last_start_opts.on_event({ type = "cell_status", index = 1, status = "idle" })
+    last_start_opts.on_event({
+      type = "cells_status",
+      cells = { { index = 0, status = "idle" }, { index = 1, status = "idle" }, { index = 2, status = "idle" } },
+    })
     local sent = {}
     for _, req in ipairs(requests) do
       if req.cmd == "execute" then
@@ -359,6 +364,23 @@ describe("M.open / M.close regressions", function()
       end
     end
     assert.are.same({ { index = 0, code = "1" }, { index = 2, code = "2" } }, sent)
+  end)
+
+  it("a running cell's outputs stay on it when a cell is added above", function()
+    local bufnr = make_buffer({ "# %%", "x = 1" }, vim.fn.tempname() .. ".ipynb")
+    M.start()
+    last_start_opts.on_ready()
+    vim.api.nvim_buf_set_lines(bufnr, 0, 0, false, { "# %%", "y = 2" })
+    local out = { output_type = "stream", name = "stdout", text = "hi\n" }
+    -- sent before the server heard of the new cell, so under the old index
+    last_start_opts.on_event({ type = "cell_outputs", index = 0, execution_count = 5, outputs = { out } })
+    last_start_opts.on_event({
+      type = "cells_status",
+      cells = { { index = 0, status = "idle" }, { index = 1, status = "busy", execution_count = 5 } },
+    })
+    local saved = vim.b[bufnr].ipynb_state.cells
+    assert.are.same({}, saved[1].outputs)
+    assert.are.equal("hi\n", table.concat(saved[2].outputs[1].text))
   end)
 
   it("run all stops at a cell the kernel aborted", function()

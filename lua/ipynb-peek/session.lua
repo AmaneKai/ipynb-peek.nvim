@@ -89,8 +89,11 @@ function M.begin(bufnr)
     --- run all / run slice chain: queue entry of the running cell -> waiter, the
     --- anchored queue, and the generation that a new chain or a cancel bumps
     run = { waiters = {}, queue = {}, generation = 0 },
-    --- number of cells in the last render or sync sent
+    --- number of cells in the last render or sync sent, the syncs that changed
+    --- it whose cells_status has not come yet, and the reports held meanwhile
     synced_cells = nil,
+    remaps = {},
+    held = {},
     --- key of the last cursor position sent to the preview
     last_cursor = nil,
     used = 0,
