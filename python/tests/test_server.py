@@ -325,6 +325,15 @@ class TestHTTPAndSecurity(unittest.TestCase):
         self.assertFalse(reply["ok"])
         self.assertIn("kernel is busy", reply["error"])
 
+    def test_kernel_that_never_gets_ready_is_shut_down(self):
+        km = mock.Mock()
+        km.client.return_value.wait_for_ready.side_effect = RuntimeError("timed out")
+        with mock.patch("jupyter_client.KernelManager", return_value=km):
+            reply = self.session.cmd_execute({"index": 0, "code": "1"})
+        self.assertFalse(reply["ok"])
+        km.shutdown_kernel.assert_called_once_with(now=True)
+        self.assertIsNone(self.session._km)
+
     def test_duration_leaves_out_the_time_queued_behind_another_cell(self):
         self.session.cmd_render({"cells": [{"cell_type": "code", "source": "a"}]})
         queued_at = time.monotonic() - 5.0

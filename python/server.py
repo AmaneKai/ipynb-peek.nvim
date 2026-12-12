@@ -33,6 +33,7 @@ HTTP_TIMEOUT = 30
 MAX_UNSYNCED_CELLS = 1000
 # Seconds an idle kernel gets to list its variables; the command loop waits on it.
 INSPECT_TIMEOUT = 10.0
+KERNEL_READY_TIMEOUT = 30
 # Seconds a cell's changed outputs wait before Neovim hears of them, so a fast
 # stream reaches the editor as a few events rather than one per chunk.
 LIVE_OUTPUTS_INTERVAL = 0.1
@@ -634,10 +635,24 @@ class NotebookSession:
                 ) from exc
 
             km = KernelManager(kernel_name=kernel_name)
-            km.start_kernel(cwd=notebook_dir)
-            kc = km.client()
-            kc.start_channels()
-            kc.wait_for_ready(timeout=30)
+            kc = None
+            try:
+                km.start_kernel(cwd=notebook_dir)
+                kc = km.client()
+                kc.start_channels()
+                kc.wait_for_ready(timeout=KERNEL_READY_TIMEOUT)
+            except BaseException:
+                # SIGTERM arrives here as SystemExit too; nothing else can stop this kernel yet.
+                if kc is not None:
+                    try:
+                        kc.stop_channels()
+                    except Exception:
+                        pass
+                try:
+                    km.shutdown_kernel(now=True)
+                except Exception:
+                    pass
+                raise
 
             with self.lock:
                 self._km = km
