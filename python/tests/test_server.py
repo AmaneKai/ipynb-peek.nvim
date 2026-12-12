@@ -15,6 +15,7 @@ import tempfile
 import threading
 import time
 import unittest
+from unittest import mock
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
@@ -314,6 +315,15 @@ class TestHTTPAndSecurity(unittest.TestCase):
         self.assertFalse(self.session.cmd_execute({"index": float("inf"), "code": "1"})["ok"])
         self.assertFalse(self.session.dispatch({"type": ["render"]})["ok"])
         self.assertEqual(server.make_handler(self.session).timeout, server.HTTP_TIMEOUT)
+
+    def test_variables_answers_at_once_while_a_cell_runs(self):
+        self.session._km = mock.Mock()
+        self.session._kc = mock.Mock()
+        self.session._running_msgs["m1"] = {"index": 0, "code_hash": "h", "start_time": 0.0}
+        reply = self.session.cmd_variables({})
+        self.session._km = self.session._kc = None
+        self.assertFalse(reply["ok"])
+        self.assertIn("kernel is busy", reply["error"])
 
     def test_duration_leaves_out_the_time_queued_behind_another_cell(self):
         self.session.cmd_render({"cells": [{"cell_type": "code", "source": "a"}]})

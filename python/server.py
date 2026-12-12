@@ -31,6 +31,8 @@ MAX_POST_BYTES = 1_048_576
 HTTP_TIMEOUT = 30
 # How far past the known cells an execute may reach before the next sync catches up.
 MAX_UNSYNCED_CELLS = 1000
+# Seconds an idle kernel gets to list its variables; the command loop waits on it.
+INSPECT_TIMEOUT = 10.0
 # Seconds a cell's changed outputs wait before Neovim hears of them, so a fast
 # stream reaches the editor as a few events rather than one per chunk.
 LIVE_OUTPUTS_INTERVAL = 0.1
@@ -1116,6 +1118,12 @@ class NotebookSession:
         with self.lock:
             if self._km is None or not self._km.is_alive() or self._kc is None:
                 return {"ok": True, "variables": []}
+            # It would queue behind the cell, and every command behind it.
+            if self._running_msgs:
+                return {
+                    "ok": False,
+                    "error": "the kernel is busy running a cell; try again when it finishes",
+                }
             # Execute + register waiter atomically under self.lock so _iopub_loop
             # can never miss a fast reply; silent=True avoids bumping In[N].
             msg_id = self._kc.execute(
@@ -1123,16 +1131,18 @@ class NotebookSession:
             )
             self._inspect_waiters[msg_id] = (evt, chunks)
         try:
-            evt.wait(timeout=10.0)
+            answered = evt.wait(timeout=INSPECT_TIMEOUT)
         finally:
             with self.lock:
                 self._inspect_waiters.pop(msg_id, None)
+        if not answered:
+            return {"ok": False, "error": f"the kernel did not answer within {INSPECT_TIMEOUT:g} s"}
 
         output = "".join(chunks)
         marker = "__IPYNB_PEEK_VARS__"
         pos = output.rfind(marker)
         if pos == -1:
-            return {"ok": True, "variables": []}
+            return {"ok": False, "error": "the kernel did not report its variables"}
         try:
             rows = json.loads(output[pos + len(marker) :].splitlines()[0])
             return {"ok": True, "variables": rows}

@@ -823,7 +823,9 @@ function M.variables()
   vim.notify("[ipynb-peek] reading kernel variables…", vim.log.levels.INFO)
   sess.client:request("variables", nil, function(decoded)
     if not decoded.ok then
-      vim.notify("[ipynb-peek] variables: " .. tostring(decoded.error), vim.log.levels.ERROR)
+      local message = tostring(decoded.error)
+      local busy = message:find("kernel is busy", 1, true)
+      vim.notify("[ipynb-peek] variables: " .. message, busy and vim.log.levels.WARN or vim.log.levels.ERROR)
       return
     end
     require("ipynb-peek.variables").show(decoded.variables or {})
