@@ -68,6 +68,21 @@ local function prefixed(opts, text)
   return "[ipynb-peek] " .. (label and (label .. ": ") or "") .. text
 end
 
+-- kernel log lines that every start or interrupt prints, with nothing to act on
+local quiet_stderr = {
+  "Kernel is running over TCP without encryption",
+  "KeyboardInterrupt caught in kernel",
+}
+
+local function is_quiet(line)
+  for _, text in ipairs(quiet_stderr) do
+    if line:find(text, 1, true) then
+      return true
+    end
+  end
+  return false
+end
+
 local function handle_line(self, line, opts)
   if line == "" then
     return
@@ -140,6 +155,7 @@ function Server:start(opts)
   self.stopping = false
 
   local stdout_partial = ""
+  local stderr_partial = ""
   local started_job_id
   -- jobstart throws instead of returning <= 0 when the executable cannot run
   local spawned, result = pcall(vim.fn.jobstart, cmd, {
@@ -158,8 +174,12 @@ function Server:start(opts)
       if self.job ~= started_job_id then
         return
       end
+      -- a line can arrive in pieces; { "" } alone is the end of the stream
+      local eof = #data == 1 and data[1] == ""
+      data[1] = stderr_partial .. data[1]
+      stderr_partial = eof and "" or table.remove(data)
       for _, line in ipairs(data) do
-        if line ~= "" then
+        if line ~= "" and not is_quiet(line) then
           local message = prefixed(opts, line)
           vim.schedule(function()
             vim.notify(message, vim.log.levels.WARN)

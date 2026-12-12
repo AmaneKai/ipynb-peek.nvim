@@ -45,3 +45,29 @@ describe("Server:stop", function()
     assert.are.equal(0, calls)
   end)
 end)
+
+describe("Server stderr", function()
+  it("joins split lines and leaves out the kernel's routine log lines", function()
+    local script = vim.fn.tempname() .. ".py"
+    vim.fn.writefile({
+      "import sys, time",
+      "sys.stderr.write('Kernel is running over TCP without encryption\\nhalf a ')",
+      "sys.stderr.flush()",
+      "time.sleep(0.2)",
+      "sys.stderr.write('line\\n')",
+    }, script)
+    local notified = {}
+    local orig_notify = vim.notify
+    vim.notify = function(msg)
+      table.insert(notified, msg)
+    end
+    local srv = server.new()
+    srv:start({ server_script = script, python = "python3" })
+    vim.wait(5000, function()
+      return srv.job == nil
+    end)
+    vim.wait(50)
+    vim.notify = orig_notify
+    assert.are.same({ "[ipynb-peek] half a line" }, notified)
+  end)
+end)
