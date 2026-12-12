@@ -1141,7 +1141,7 @@ local function close_session(sess)
   if not sess:is_current() then
     return
   end
-  -- replies that fail after the close still name the notebook
+  -- messages that land after the close still name the notebook
   sess.closed_name = notebook_name(sess)
   sess.ready_queue = {}
   sess.preview_on_ready = false

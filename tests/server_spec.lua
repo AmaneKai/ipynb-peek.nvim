@@ -31,3 +31,17 @@ describe("server.command", function()
     end
   end)
 end)
+
+describe("Server:stop", function()
+  it("drops pending replies without failing them", function()
+    local srv = server.new()
+    local calls = 0
+    srv.pending[1] = function()
+      calls = calls + 1
+    end
+    srv:stop()
+    vim.wait(20)
+    assert.are.same({}, srv.pending)
+    assert.are.equal(0, calls)
+  end)
+end)

@@ -244,7 +244,8 @@ end
 
 function Server:stop()
   self.stopping = true
-  self:fail_pending("preview server stopped")
+  -- a stop on purpose drops its pending replies; only an exit fails them
+  self.pending = {}
   if self.job then
     pcall(vim.fn.chanclose, self.job, "stdin")
     vim.fn.jobstop(self.job)
