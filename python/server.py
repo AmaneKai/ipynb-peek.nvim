@@ -17,6 +17,7 @@ import sys
 import threading
 import time
 from typing import Any
+import unicodedata
 import urllib.parse
 
 _HERE = os.path.dirname(os.path.abspath(__file__))
@@ -118,6 +119,63 @@ def _outputs_size(outputs: list[dict[str, Any]]) -> int:
         if isinstance(data, dict):
             size += sum(len(v) for v in data.values() if isinstance(v, str))
     return size
+
+
+def _settle_line(line: str, partial: bool) -> str:
+    """What a terminal shows for one line of stream text."""
+    if "\x1b" in line:
+        # Escape codes take no columns, so keep whole frames rather than splice them.
+        parts = line.split("\r")
+        last = next((p for p in reversed(parts[:-1]) if p), "")
+        if partial and len(parts) > 1:
+            return last + "\r" + parts[-1]
+        return parts[-1] or last
+    # One entry per terminal cell; "" is the right half of a wide character.
+    screen: list[str] = []
+    col = 0
+    for ch in line:
+        if ch == "\r":
+            col = 0
+        elif ch == "\b":
+            col = max(0, col - 1)
+        elif col and unicodedata.category(ch) in ("Mn", "Me"):
+            start = col - 1
+            while start and screen[start] == "":
+                start -= 1
+            screen[start] += ch
+        else:
+            width = 2 if unicodedata.east_asian_width(ch) in ("W", "F") else 1
+            # A wide character written over in part goes, as in a terminal.
+            for cell in range(col, min(col + width, len(screen))):
+                start = cell
+                while start and screen[start] == "":
+                    start -= 1
+                end = start + 1
+                while end < len(screen) and screen[end] == "":
+                    end += 1
+                screen[start:end] = [" "] * (end - start)
+            screen[col:col + width] = [ch] + [""] * (width - 1)
+            col += width
+    shown = "".join(screen)
+    if partial and col < len(screen):
+        if screen[col] == "":
+            # The cursor sits inside a wide character; the next chunk replays the raw line.
+            return line
+        # Writing the start again puts the cursor back for the next chunk.
+        return shown + "\r" + "".join(screen[:col])
+    return shown
+
+
+def _append_stream(text: str, chunk: str) -> str:
+    """Append a stream chunk, dropping what \\r and \\b overwrote, as Jupyter stores it."""
+    start = text.rfind("\n") + 1
+    tail = text[start:] + chunk
+    if "\r" not in tail and "\b" not in tail:
+        return text + chunk
+    lines = tail.split("\n")
+    settled = [_settle_line(line, False) for line in lines[:-1]]
+    settled.append(_settle_line(lines[-1], True))
+    return text[:start] + "\n".join(settled)
 
 
 def _make_cell(
@@ -904,9 +962,9 @@ class NotebookSession:
             and outputs[-1].get("name") == name
         )
         if same_stream:
-            outputs[-1]["text"] += text
+            outputs[-1]["text"] = _append_stream(outputs[-1]["text"], text)
         else:
-            outputs.append({"output_type": "stream", "name": name, "text": text})
+            outputs.append({"output_type": "stream", "name": name, "text": _append_stream("", text)})
         self._queue_live_outputs(idx)
         self._broadcast_cell(idx)
 

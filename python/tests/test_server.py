@@ -415,6 +415,31 @@ class TestLiveOutputs(unittest.TestCase):
         self.assertEqual(self._reported()[-1]["outputs"][0]["text"], "0\n1\n2\n3\n")
 
 
+class TestStreamText(unittest.TestCase):
+    """Stream text is stored as a terminal shows it, as Jupyter does."""
+
+    def test_progress_frames_overwritten_by_carriage_returns_are_dropped(self):
+        text = ""
+        for i in range(2000):
+            text = server._append_stream(text, f"\r{i:5d}/2000")
+        self.assertEqual(server._append_stream(text, " done\n"), " 1999/2000 done\n")
+
+    def test_same_text_whatever_the_chunks(self):
+        raw = "a\r\nloading 10%\rloading 100%\nab\bc 1\r 2\nlast\rpar"
+        shown = "a\nloading 100%\n 2 1\npart\rpar"
+        for cut in range(len(raw) + 1):
+            for cut2 in range(cut, len(raw) + 1):
+                text = ""
+                for chunk in (raw[:cut], raw[cut:cut2], raw[cut2:]):
+                    text = server._append_stream(text, chunk)
+                self.assertEqual(text, shown, (cut, cut2))
+
+    def test_wide_characters_and_escape_codes(self):
+        self.assertEqual(server._append_stream("", "日本語\rab\n"), "ab本語\n")
+        colored = "".join(f"\r\x1b[32m{p:3d}%\x1b[0m" for p in range(0, 101, 10))
+        self.assertEqual(server._append_stream("", colored + "\n"), "\x1b[32m100%\x1b[0m\n")
+
+
 class TestStdioProtocol(unittest.TestCase):
     def _spawn(self, *args: str):
         server_py = os.path.join(
