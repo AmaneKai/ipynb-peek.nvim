@@ -1230,6 +1230,34 @@ function M.set(bufnr, mode)
   enable(bufnr, nb_state)
 end
 
+local function shows_error(entry)
+  if entry.parts then
+    for _, part in ipairs(entry.parts) do
+      if part.kind == "error" then
+        return true
+      end
+    end
+    return false
+  end
+  for _, out in ipairs(type(entry.outputs) == "table" and entry.outputs or {}) do
+    if type(out) == "table" and out.output_type == "error" then
+      return true
+    end
+  end
+  return false
+end
+
+--- A function of a 0-based cell index of {bufnr}: whether the outputs that
+--- cell shows, the saved ones before any run, hold an error.
+function M.error_cells(bufnr)
+  local stored = M.is_enabled(bufnr) and buffers[bufnr] or notebook_state(bufnr)
+  local matched = stored and select(3, match(bufnr, stored)) or {}
+  return function(index)
+    local entry = matched[index + 1]
+    return entry ~= nil and shows_error(entry)
+  end
+end
+
 --- Opens the full output of the code cell at {row} in a scratch split.
 function M.open(bufnr, row)
   local stored = M.is_enabled(bufnr) and buffers[bufnr] or notebook_state(bufnr)
