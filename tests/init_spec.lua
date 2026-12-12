@@ -329,6 +329,38 @@ describe("M.open / M.close regressions", function()
     assert.are.same({ 1 }, sent)
   end)
 
+  it("a run queued while the server starts follows its cell when cells are added", function()
+    local bufnr = make_buffer({ "# %%", "a = 1", "# %%", "b = 2" }, vim.fn.tempname() .. ".ipynb")
+    M.start()
+    vim.api.nvim_win_set_cursor(0, { 4, 0 })
+    M.run_cell()
+    vim.api.nvim_buf_set_lines(bufnr, 0, 0, false, { "# %%", "z = 0" })
+    requests = {}
+    last_start_opts.on_ready()
+    local execute = vim.tbl_filter(function(req)
+      return req.cmd == "execute"
+    end, requests)[1]
+    assert.are.same({ index = 2, code = "b = 2" }, execute.fields)
+  end)
+
+  it("run all goes on when a cell is added above the running one", function()
+    local bufnr = make_buffer({ "# %%", "1", "# %%", "2" }, vim.fn.tempname() .. ".ipynb")
+    M.start()
+    last_start_opts.on_ready()
+    requests = {}
+    M.run_all()
+    vim.api.nvim_buf_set_lines(bufnr, 0, 0, false, { "# %%", "0" })
+    -- the server moved the running cell along with the sync
+    last_start_opts.on_event({ type = "cell_status", index = 1, status = "idle" })
+    local sent = {}
+    for _, req in ipairs(requests) do
+      if req.cmd == "execute" then
+        table.insert(sent, req.fields)
+      end
+    end
+    assert.are.same({ { index = 0, code = "1" }, { index = 2, code = "2" } }, sent)
+  end)
+
   it("run all stops at a cell the kernel aborted", function()
     make_buffer({ "# %%", "1", "# %%", "2" }, vim.fn.tempname() .. ".ipynb")
     M.start()

@@ -245,6 +245,7 @@ local function schedule_render(sess, delay)
     local path = vim.api.nvim_buf_get_name(bufnr)
     local dir = vim.fn.fnamemodify(path, ":h")
     local content = ipynb.buffer_to_json(bufnr)
+    sess.synced_cells = #cells.parse(bufnr)
     sess.client:request("render", { notebook = content, dir = dir, path = path }, function(decoded)
       if not decoded.ok then
         say(sess, "render error: " .. tostring(decoded.error), vim.log.levels.ERROR)
@@ -300,6 +301,7 @@ local function send_sync_payload(sess)
       source = cells.display_source_from_lines(lines, cell),
     })
   end
+  sess.synced_cells = #parsed
   sess.client:request("sync", { cells = live_cells }, function(decoded)
     if not decoded.ok then
       say(sess, "sync error: " .. tostring(decoded.error), vim.log.levels.ERROR)
@@ -311,6 +313,16 @@ end
 local function sync_now(sess)
   sess.client:cancel_key("sync")
   send_sync_payload(sess)
+end
+
+--- Syncs at once when cells were added or deleted since the last sync, as
+--- indices sent or received meanwhile point at the wrong cells.
+local function sync_if_moved(sess)
+  if sess.synced_cells ~= nil and #cells.parse(sess.bufnr) ~= sess.synced_cells then
+    sync_now(sess)
+    return true
+  end
+  return false
 end
 
 local function schedule_sync(sess)
@@ -408,6 +420,58 @@ local function advance_from(win, bufnr, parsed, lines, index)
   cells.jump_to_cell_in_window(win, bufnr, index + 1, 1, false)
 end
 
+-- marks the marker row of a cell whose run is queued, so the run follows the
+-- cell through edits instead of keeping its index
+local anchor_ns = vim.api.nvim_create_namespace("ipynb-peek-run")
+
+--- The mark spans the row's line break, so deleting the row loses it and
+--- retyping the marker does not.
+local function anchor_cell(bufnr, cell)
+  local row = cell.start_line - 1
+  return vim.api.nvim_buf_set_extmark(bufnr, anchor_ns, row, 0, {
+    end_row = row + 1,
+    end_col = 0,
+    invalidate = true,
+    strict = false,
+  })
+end
+
+local function drop_anchor(bufnr, anchor)
+  if vim.api.nvim_buf_is_valid(bufnr) then
+    vim.api.nvim_buf_del_extmark(bufnr, anchor_ns, anchor)
+  end
+end
+
+--- Index of the code cell queue entry `entry` runs, or nil once that cell is
+--- deleted or no longer a code cell. An anchor lost to a rewrite of the whole
+--- buffer (:e!, a formatter) moves to the cell at the entry's last index when
+--- that cell still has the source the run was asked for.
+local function entry_index(bufnr, entry)
+  if not vim.api.nvim_buf_is_valid(bufnr) then
+    return nil
+  end
+  local mark = vim.api.nvim_buf_get_extmark_by_id(bufnr, anchor_ns, entry.anchor, { details = true })
+  local parsed, lines = cells.snapshot(bufnr)
+  if mark[1] ~= nil and not mark[3].invalid then
+    for pos, cell in ipairs(parsed) do
+      if cell.start_line - 1 == mark[1] then
+        if cell.cell_type ~= "code" then
+          return nil
+        end
+        entry.index = pos - 1
+        return entry.index
+      end
+    end
+  end
+  local cell = parsed[entry.index + 1]
+  if not cell or cell.cell_type ~= "code" or cells.source_from_lines(lines, cell) ~= entry.source then
+    return nil
+  end
+  drop_anchor(bufnr, entry.anchor)
+  entry.anchor = anchor_cell(bufnr, cell)
+  return entry.index
+end
+
 function M.run_cell(advance)
   local bufnr = vim.api.nvim_get_current_buf()
   local win = vim.api.nvim_get_current_win()
@@ -441,13 +505,24 @@ function M.run_cell(advance)
     end
     return
   end
+  local entry = { anchor = anchor_cell(bufnr, cell), index = index, source = source }
   local accepted = with_session(bufnr, function(sess)
-    sess.client:request("execute", { index = index, code = source }, function(decoded)
+    local current = entry_index(bufnr, entry)
+    drop_anchor(bufnr, entry.anchor)
+    if current == nil then
+      say(sess, "run skipped: its cell was deleted", vim.log.levels.WARN)
+      return
+    end
+    sync_if_moved(sess)
+    sess.client:request("execute", { index = current, code = source }, function(decoded)
       if not decoded.ok then
         say(sess, "execute error: " .. tostring(decoded.error), vim.log.levels.ERROR)
       end
     end)
   end)
+  if not accepted then
+    drop_anchor(bufnr, entry.anchor)
+  end
   if accepted and advance then
     advance_from(win, bufnr, parsed, lines, index)
   end
@@ -545,11 +620,19 @@ function M.jump_to_cell(target)
   end)
 end
 
+local function drop_chain(sess)
+  for _, entry in ipairs(sess.run.queue) do
+    drop_anchor(sess.bufnr, entry.anchor)
+  end
+  sess.run.queue = {}
+end
+
 local function cancel_run_all(sess, message)
   local run = sess.run
   local had_waiters = next(run.waiters) ~= nil
   run.generation = run.generation + 1
   run.waiters = {}
+  drop_chain(sess)
   if had_waiters and message then
     local text = labeled(sess, "run canceled: " .. message)
     vim.schedule(function()
@@ -558,6 +641,8 @@ local function cancel_run_all(sess, message)
   end
 end
 
+--- Anchors the code cells at `indices` with the source each has now; each
+--- one's index is read again when its turn comes.
 local function build_exec_queue(bufnr, indices)
   local parsed, lines = cells.snapshot(bufnr)
   local queue = {}
@@ -565,7 +650,7 @@ local function build_exec_queue(bufnr, indices)
     local cell = parsed[idx + 1]
     local source = cell and cell.cell_type == "code" and cells.source_from_lines(lines, cell)
     if source and not source:match("^%s*$") then
-      table.insert(queue, { index = idx, source = source })
+      table.insert(queue, { anchor = anchor_cell(bufnr, cell), index = idx, source = source })
     end
   end
   return queue
@@ -578,40 +663,53 @@ local function step_queue(sess, queue, position, generation, label)
   end
   local entry = queue[position]
   if not entry then
+    drop_chain(sess)
+    return
+  end
+  local index = entry_index(sess.bufnr, entry)
+  if index == nil then
+    -- deleted since the run was asked for
+    step_queue(sess, queue, position + 1, generation, label)
     return
   end
 
-  run.waiters[entry.index] = function(status_info)
+  local waiter = { label = label }
+  waiter.done = function(status_info)
     if generation ~= run.generation then
       return
     end
     if status_info.aborted then
-      say(sess, label .. " stopped: the kernel did not run cell " .. (entry.index + 1), vim.log.levels.WARN)
+      say(sess, label .. " stopped: the kernel did not run cell " .. (status_info.index + 1), vim.log.levels.WARN)
+      drop_chain(sess)
       return
     end
     if status_info.has_error then
-      say(sess, label .. " stopped: cell " .. (entry.index + 1) .. " errored", vim.log.levels.WARN)
+      say(sess, label .. " stopped: cell " .. (status_info.index + 1) .. " errored", vim.log.levels.WARN)
+      drop_chain(sess)
       return
     end
     step_queue(sess, queue, position + 1, generation, label)
   end
+  run.waiters[entry] = waiter
 
-  sess.client:request("execute", { index = entry.index, code = entry.source }, function(decoded)
+  sync_if_moved(sess)
+  sess.client:request("execute", { index = index, code = entry.source }, function(decoded)
     if decoded.ok then
+      waiter.sent = true
       return
     end
     if generation == run.generation then
-      run.waiters[entry.index] = nil
+      run.waiters[entry] = nil
+      drop_chain(sess)
     end
     say(sess, "execute error: " .. tostring(decoded.error), vim.log.levels.ERROR)
   end)
 end
 
-local function run_indices(sess, indices, label)
+local function start_chain(sess, queue, label)
   if not sess:is_current() then
     return
   end
-  local queue = build_exec_queue(sess.bufnr, indices)
   if #queue == 0 then
     vim.notify("[ipynb-peek] " .. label .. ": no code cells to run", vim.log.levels.INFO)
     return
@@ -619,7 +717,58 @@ local function run_indices(sess, indices, label)
   local run = sess.run
   run.generation = run.generation + 1
   run.waiters = {}
+  drop_chain(sess)
+  run.queue = queue
   step_queue(sess, queue, 1, run.generation, label)
+end
+
+local function run_indices(sess, indices, label)
+  if sess:is_current() then
+    start_chain(sess, build_exec_queue(sess.bufnr, indices), label)
+  end
+end
+
+local function stop_lost_chain(sess, waiter)
+  say(sess, waiter.label .. " stopped: its running cell was deleted or replaced", vim.log.levels.WARN)
+  cancel_run_all(sess)
+end
+
+--- Hands an idle report to the chain waiter of the cell now at its index.
+local function settle_waiter(sess, status_info)
+  for entry, waiter in pairs(sess.run.waiters) do
+    local index = entry_index(sess.bufnr, entry)
+    if index == nil then
+      stop_lost_chain(sess, waiter)
+      return
+    end
+    if index == status_info.index then
+      sess.run.waiters[entry] = nil
+      waiter.done(status_info)
+      return
+    end
+  end
+end
+
+--- The server reports every cell after each sync, under the new indices. A
+--- waiter whose cell finished while its index moved settles here, and one
+--- whose cell was deleted ends the chain.
+local function settle_waiter_from_all(sess, list)
+  for entry, waiter in pairs(sess.run.waiters) do
+    if waiter.sent then
+      local index = entry_index(sess.bufnr, entry)
+      if index == nil then
+        stop_lost_chain(sess, waiter)
+        return
+      end
+      for _, info in ipairs(list) do
+        if type(info) == "table" and info.index == index and info.status == "idle" then
+          sess.run.waiters[entry] = nil
+          waiter.done(info)
+          return
+        end
+      end
+    end
+  end
 end
 
 function M.run_all()
@@ -637,9 +786,15 @@ function M.run_all()
       table.insert(indices, position - 1)
     end
   end
-  with_session(bufnr, function(sess)
-    run_indices(sess, indices, "run all")
+  local queue = build_exec_queue(bufnr, indices)
+  local accepted = with_session(bufnr, function(sess)
+    start_chain(sess, queue, "run all")
   end)
+  if not accepted then
+    for _, entry in ipairs(queue) do
+      drop_anchor(bufnr, entry.anchor)
+    end
+  end
 end
 
 local function current_code_cell_index(bufnr)
@@ -1156,16 +1311,14 @@ local function handle_event(sess, decoded)
     if sess.runtime:is_busy(decoded.index) ~= was_busy then
       output.running_changed(bufnr)
     end
-    local waiters = sess.run.waiters
-    local waiter = waiters[decoded.index]
-    if waiter and decoded.status == "idle" then
-      waiters[decoded.index] = nil
-      waiter(decoded)
+    if decoded.status == "idle" then
+      settle_waiter(sess, decoded)
     end
   elseif etype == "cells_status" and type(decoded.cells) == "table" then
     sess.runtime:set_all(decoded.cells)
     apply_cells_status(sess, decoded.cells)
     output.running_changed(bufnr)
+    settle_waiter_from_all(sess, decoded.cells)
   end
 end
 
@@ -1197,6 +1350,7 @@ local function close_session(sess)
   if vim.api.nvim_buf_is_valid(bufnr) then
     vim.api.nvim_clear_autocmds({ group = aug, buffer = bufnr })
     vim.api.nvim_buf_clear_namespace(bufnr, status_ns, 0, -1)
+    vim.api.nvim_buf_clear_namespace(bufnr, anchor_ns, 0, -1)
   end
   cells.invalidate(bufnr)
   output.running_changed(bufnr)
@@ -1312,7 +1466,9 @@ local function register_session_autocmds(sess)
     group = aug,
     buffer = bufnr,
     callback = function()
-      schedule_sync(sess)
+      if not sync_if_moved(sess) then
+        schedule_sync(sess)
+      end
     end,
   })
   vim.api.nvim_create_autocmd("InsertEnter", {
