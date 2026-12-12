@@ -577,6 +577,10 @@ local function step_queue(sess, queue, position, generation, label)
     if generation ~= run.generation then
       return
     end
+    if status_info.aborted then
+      say(sess, label .. " stopped: the kernel did not run cell " .. (entry.index + 1), vim.log.levels.WARN)
+      return
+    end
     if status_info.has_error then
       say(sess, label .. " stopped: cell " .. (entry.index + 1) .. " errored", vim.log.levels.WARN)
       return

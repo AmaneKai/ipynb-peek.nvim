@@ -311,6 +311,29 @@ describe("M.open / M.close regressions", function()
     assert.are.equal("audit", requests[2].fields.kind)
   end)
 
+  it("run all stops at a cell the kernel aborted", function()
+    make_buffer({ "# %%", "1", "# %%", "2" }, vim.fn.tempname() .. ".ipynb")
+    M.start()
+    last_start_opts.on_ready()
+    requests = {}
+    M.run_all()
+    local function executes()
+      return vim.tbl_filter(function(req)
+        return req.cmd == "execute"
+      end, requests)
+    end
+    assert.are.equal(1, #executes())
+    local orig_notify = vim.notify
+    local warned = {}
+    vim.notify = function(msg)
+      table.insert(warned, msg)
+    end
+    last_start_opts.on_event({ type = "cell_status", index = 0, status = "idle", aborted = true })
+    vim.notify = orig_notify
+    assert.are.equal(1, #executes())
+    assert.is_truthy(warned[1]:find("did not run cell 1", 1, true))
+  end)
+
   it("rejects a second notebook while one preview is open", function()
     local first = make_buffer({ "# %%", "1" }, vim.fn.tempname() .. ".ipynb")
     M.open()
