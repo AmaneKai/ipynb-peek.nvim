@@ -921,6 +921,8 @@ local function apply_cell_status(sess, status_info, parsed)
     sign_text = icon.sign_text,
     sign_hl_group = icon.hl_group,
     virt_text = virt ~= "" and { { virt, is_stale_hl and "DiagnosticWarn" or "Comment" } } or nil,
+    -- the label takes the line's background, so a tinted line stays tinted under it
+    hl_mode = "combine",
   })
 end
 
