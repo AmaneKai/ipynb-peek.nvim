@@ -93,6 +93,33 @@ describe("textobjects boundary, error, and stale motions", function()
     assert.is_nil(textobjects.error_target(preamble, 1, "prev", every))
     assert.is_nil(textobjects.stale_target(preamble, 2, "prev", every))
   end)
+
+  it("]e finds a saved traceback before a session starts", function()
+    local ipynb = require("ipynb-peek.ipynb")
+    local path = vim.fn.tempname() .. ".ipynb"
+    local text = ipynb.encode_notebook({
+      nbformat = 4,
+      nbformat_minor = 5,
+      metadata = vim.empty_dict(),
+      cells = {
+        { cell_type = "code", source = { "a = 1" }, outputs = {}, metadata = vim.empty_dict() },
+        {
+          cell_type = "code",
+          source = { "1 / 0" },
+          metadata = vim.empty_dict(),
+          outputs = { { output_type = "error", ename = "ZeroDivisionError", evalue = "", traceback = {} } },
+        },
+      },
+    })
+    vim.fn.writefile(vim.split(text, "\n", { plain = true }), path, "b")
+    local bufnr = vim.api.nvim_create_buf(false, false)
+    vim.api.nvim_buf_set_name(bufnr, path)
+    vim.api.nvim_set_current_buf(bufnr)
+    ipynb.read_buffer(bufnr, path)
+    vim.api.nvim_win_set_cursor(0, { 1, 0 })
+    textobjects.jump_error("next")
+    assert.are.equal(cells.parse(bufnr)[2].start_line, vim.api.nvim_win_get_cursor(0)[1])
+  end)
 end)
 
 describe("runtime", function()

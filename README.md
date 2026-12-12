@@ -126,7 +126,7 @@ require("ipynb-peek").setup({
     edge = false,            -- text at the right end of every output row
     margin = 0,              -- columns left free at the right
   },
-  keymaps = {
+  keymaps = {                -- false turns off all of these
     open = "<leader>jo",
     close = "<leader>jc",
     run_cell = "<leader>jr",
@@ -208,6 +208,8 @@ Images and HTML show as one-line placeholders. With `images = "inline"`, PNG ima
 `:IpynbPeekOutput` turns the blocks on or off for the current buffer. Without `output.enable` in `setup()`, outputs then appear when a cell finishes, not while it runs.
 
 With `start_on_run = true`, a run command starts the kernel when no session is running, without opening the preview. `:IpynbPeekOpen` opens it later.
+
+When a cell calls `input()` or `getpass`, Neovim asks for the answer, and so does the preview when it is open. The first answer goes to the kernel.
 
 ### Markdown cells in Neovim
 

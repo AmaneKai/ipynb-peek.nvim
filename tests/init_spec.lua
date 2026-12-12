@@ -105,6 +105,18 @@ describe("M.jump_to_next_cell / M.jump_to_previous_cell", function()
     vim.api.nvim_feedkeys("2]j", "x", false)
     assert.are.equal(8, vim.api.nvim_win_get_cursor(0)[1])
   end)
+
+  it("moves the current window when the notebook shows in a split", function()
+    make_buffer(lines)
+    local other = vim.api.nvim_get_current_win()
+    vim.cmd("belowright split")
+    vim.api.nvim_win_set_cursor(0, { 2, 0 })
+    M.jump_to_next_cell()
+    M.jump_to_cell(4)
+    assert.are.equal(11, vim.api.nvim_win_get_cursor(0)[1])
+    assert.are.equal(1, vim.api.nvim_win_get_cursor(other)[1])
+    vim.cmd("only")
+  end)
 end)
 
 describe("M.jump_to_cell", function()
@@ -216,6 +228,23 @@ describe("M.open / M.close regressions", function()
     assert.are.equal(second, live().bufnr)
   end)
 
+  it("starts nothing for a notebook that could not be read", function()
+    local bufnr = make_buffer({ '{"cells": [' }, vim.fn.tempname() .. ".ipynb")
+    vim.b[bufnr].ipynb_read_error = "invalid JSON"
+    local orig_notify = vim.notify
+    local warned = {}
+    vim.notify = function(msg)
+      table.insert(warned, msg)
+    end
+    M.open()
+    M.start()
+    M.run_all()
+    vim.notify = orig_notify
+    assert.are.equal(0, server_start_calls)
+    assert.are.equal(3, #warned)
+    assert.is_truthy(warned[1]:find("could not be read", 1, true))
+  end)
+
   it("does not trigger render on BufEnter or BufWritePost (uses sync on save)", function()
     local bufnr = make_buffer({ "# %%", "x = 1" }, vim.fn.tempname() .. ".ipynb")
     M.open()
@@ -280,6 +309,119 @@ describe("M.open / M.close regressions", function()
     assert.are.equal("sync", requests[1].cmd)
     assert.are.equal("dag_query", requests[2].cmd)
     assert.are.equal("audit", requests[2].fields.kind)
+  end)
+
+  it("sends no empty code cell to the kernel", function()
+    make_buffer({ "# %%", "", "# %%", "x = 1", "# %%", "  " }, vim.fn.tempname() .. ".ipynb")
+    M.start()
+    last_start_opts.on_ready()
+    requests = {}
+    vim.api.nvim_win_set_cursor(0, { 2, 0 })
+    M.run_cell_and_advance()
+    assert.are.equal(4, vim.api.nvim_win_get_cursor(0)[1])
+    M.run_all()
+    local sent = {}
+    for _, req in ipairs(requests) do
+      if req.cmd == "execute" then
+        table.insert(sent, req.fields.index)
+      end
+    end
+    assert.are.same({ 1 }, sent)
+  end)
+
+  it("a run queued while the server starts follows its cell when cells are added", function()
+    local bufnr = make_buffer({ "# %%", "a = 1", "# %%", "b = 2" }, vim.fn.tempname() .. ".ipynb")
+    M.start()
+    vim.api.nvim_win_set_cursor(0, { 4, 0 })
+    M.run_cell()
+    vim.api.nvim_buf_set_lines(bufnr, 0, 0, false, { "# %%", "z = 0" })
+    requests = {}
+    last_start_opts.on_ready()
+    local execute = vim.tbl_filter(function(req)
+      return req.cmd == "execute"
+    end, requests)[1]
+    assert.are.same({ index = 2, code = "b = 2" }, execute.fields)
+  end)
+
+  it("run all goes on when a cell is added above the running one", function()
+    local bufnr = make_buffer({ "# %%", "1", "# %%", "2" }, vim.fn.tempname() .. ".ipynb")
+    M.start()
+    last_start_opts.on_ready()
+    requests = {}
+    M.run_all()
+    requests[#requests].cb({ ok = true })
+    vim.api.nvim_buf_set_lines(bufnr, 0, 0, false, { "# %%", "0" })
+    -- the server moved the running cell along with the sync
+    last_start_opts.on_event({ type = "cell_status", index = 1, status = "idle" })
+    last_start_opts.on_event({
+      type = "cells_status",
+      cells = { { index = 0, status = "idle" }, { index = 1, status = "idle" }, { index = 2, status = "idle" } },
+    })
+    local sent = {}
+    for _, req in ipairs(requests) do
+      if req.cmd == "execute" then
+        table.insert(sent, req.fields)
+      end
+    end
+    assert.are.same({ { index = 0, code = "1" }, { index = 2, code = "2" } }, sent)
+  end)
+
+  it("a running cell's outputs stay on it when a cell is added above", function()
+    local bufnr = make_buffer({ "# %%", "x = 1" }, vim.fn.tempname() .. ".ipynb")
+    M.start()
+    last_start_opts.on_ready()
+    vim.api.nvim_buf_set_lines(bufnr, 0, 0, false, { "# %%", "y = 2" })
+    local out = { output_type = "stream", name = "stdout", text = "hi\n" }
+    -- sent before the server heard of the new cell, so under the old index
+    last_start_opts.on_event({ type = "cell_outputs", index = 0, execution_count = 5, outputs = { out } })
+    last_start_opts.on_event({
+      type = "cells_status",
+      cells = { { index = 0, status = "idle" }, { index = 1, status = "busy", execution_count = 5 } },
+    })
+    local saved = vim.b[bufnr].ipynb_state.cells
+    assert.are.same({}, saved[1].outputs)
+    assert.are.equal("hi\n", table.concat(saved[2].outputs[1].text))
+  end)
+
+  it("asks for input() in Neovim and sends the answer for that request", function()
+    make_buffer({ "# %%", "input()" }, vim.fn.tempname() .. ".ipynb")
+    M.start()
+    last_start_opts.on_ready()
+    requests = {}
+    local orig_input = vim.ui.input
+    local asked
+    vim.ui.input = function(opts, on_confirm)
+      asked = opts.prompt
+      on_confirm("Ada")
+    end
+    last_start_opts.on_event({ type = "input_request", request = "r1", prompt = "name? ", password = false })
+    vim.ui.input = orig_input
+    assert.are.equal("name? ", asked)
+    assert.are.equal("input", requests[1].cmd)
+    assert.are.same({ value = "Ada", request = "r1" }, requests[1].fields)
+  end)
+
+  it("run all stops at a cell the kernel aborted", function()
+    make_buffer({ "# %%", "1", "# %%", "2" }, vim.fn.tempname() .. ".ipynb")
+    M.start()
+    last_start_opts.on_ready()
+    requests = {}
+    M.run_all()
+    local function executes()
+      return vim.tbl_filter(function(req)
+        return req.cmd == "execute"
+      end, requests)
+    end
+    assert.are.equal(1, #executes())
+    local orig_notify = vim.notify
+    local warned = {}
+    vim.notify = function(msg)
+      table.insert(warned, msg)
+    end
+    last_start_opts.on_event({ type = "cell_status", index = 0, status = "idle", aborted = true })
+    vim.notify = orig_notify
+    assert.are.equal(1, #executes())
+    assert.is_truthy(warned[1]:find("did not run cell 1", 1, true))
   end)
 
   it("rejects a second notebook while one preview is open", function()
@@ -561,5 +703,18 @@ describe("kernel_per_notebook", function()
 
     M.close_all()
     assert.is_nil(live())
+  end)
+end)
+
+describe("setup keymaps = false", function()
+  it("sets no default keys instead of raising", function()
+    local saved = vim.deepcopy(M.config)
+    M.setup({ keymaps = false })
+    local bufnr = make_buffer({ "# %%", "1" }, vim.fn.tempname() .. ".ipynb")
+    vim.api.nvim_exec_autocmds("BufEnter", { buffer = bufnr })
+    M.config = saved
+    for _, map in ipairs(vim.api.nvim_buf_get_keymap(bufnr, "n")) do
+      assert.is_nil((map.desc or ""):match("^ipynb%-peek: run"))
+    end
   end)
 end)

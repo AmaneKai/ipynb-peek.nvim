@@ -79,12 +79,12 @@ local function drawn_buf(bufnr)
   return vim.api.nvim_get_current_buf()
 end
 
---- With a session per notebook, a notebook shows its own (none when it has
---- none) and any other buffer the most recently used one.
+--- A notebook shows its own session (none when it has none); any other buffer
+--- shows the most recently used one.
 local function shown(bufnr)
   bufnr = drawn_buf(bufnr)
-  local own = session.shown(bufnr)
-  if own or not session.per_notebook or not vim.api.nvim_buf_is_valid(bufnr) then
+  local own = session.get(bufnr)
+  if own or not vim.api.nvim_buf_is_valid(bufnr) then
     return own
   end
   if vim.api.nvim_buf_get_name(bufnr):match("%.ipynb$") then

@@ -6,6 +6,7 @@ import copy
 import http.client
 import json
 import os
+import queue
 import re
 import signal
 import socket
@@ -15,6 +16,7 @@ import tempfile
 import threading
 import time
 import unittest
+from unittest import mock
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
@@ -310,16 +312,59 @@ class TestHTTPAndSecurity(unittest.TestCase):
         self.assertFalse(self.session.cmd_render({"notebook": "[]"})["ok"])
         self.assertFalse(self.session.cmd_sync({"cells": "not-a-list"})["ok"])
         self.assertFalse(self.session.cmd_execute({"index": -1, "code": "1"})["ok"])
+        self.assertFalse(self.session.cmd_execute({"index": 10**9, "code": "1"})["ok"])
+        self.assertFalse(self.session.cmd_execute({"index": float("inf"), "code": "1"})["ok"])
+        self.assertFalse(self.session.dispatch({"type": ["render"]})["ok"])
+        self.assertEqual(server.make_handler(self.session).timeout, server.HTTP_TIMEOUT)
+
+    def test_variables_answers_at_once_while_a_cell_runs(self):
+        self.session._km = mock.Mock()
+        self.session._kc = mock.Mock()
+        self.session._running_msgs["m1"] = {"index": 0, "code_hash": "h", "start_time": 0.0}
+        reply = self.session.cmd_variables({})
+        self.session._km = self.session._kc = None
+        self.assertFalse(reply["ok"])
+        self.assertIn("kernel is busy", reply["error"])
+
+    def test_kernel_that_never_gets_ready_is_shut_down(self):
+        km = mock.Mock()
+        km.client.return_value.wait_for_ready.side_effect = RuntimeError("timed out")
+        fake = mock.Mock(KernelManager=mock.Mock(return_value=km))
+        with mock.patch.dict(sys.modules, {"jupyter_client": fake}):
+            reply = self.session.cmd_execute({"index": 0, "code": "1"})
+        self.assertFalse(reply["ok"])
+        km.shutdown_kernel.assert_called_once_with(now=True)
+        self.assertIsNone(self.session._km)
 
     def test_duration_leaves_out_the_time_queued_behind_another_cell(self):
         self.session.cmd_render({"cells": [{"cell_type": "code", "source": "a"}]})
         queued_at = time.monotonic() - 5.0
         self.session._running_msgs["p"] = {"index": 0, "code_hash": "h", "start_time": queued_at}
+        for msg_type, content in (
+            ("status", {"execution_state": "busy"}),
+            ("execute_input", {"execution_count": 1}),
+            ("status", {"execution_state": "idle"}),
+        ):
+            self.session._handle_iopub_msg(
+                {"parent_header": {"msg_id": "p"}, "msg_type": msg_type, "content": content}
+            )
+        self.assertLess(self.session.cells[0]["duration_ms"], 1000)
+
+    def test_queued_run_the_kernel_aborts_leaves_its_cell_as_it_was(self):
+        saved = {"output_type": "stream", "name": "stdout", "text": "old\n"}
+        self.session.cmd_render(
+            {"cells": [{"cell_type": "code", "source": "a", "execution_count": 3, "outputs": [saved]}]}
+        )
+        self.session._running_msgs["p"] = {"index": 0, "code_hash": "h", "start_time": 0.0}
+        self.events.clear()
         for state in ("busy", "idle"):
             self.session._handle_iopub_msg(
                 {"parent_header": {"msg_id": "p"}, "msg_type": "status", "content": {"execution_state": state}}
             )
-        self.assertLess(self.session.cells[0]["duration_ms"], 1000)
+        cell = self.session.cells[0]
+        self.assertEqual(([saved], 3), (cell["outputs"], cell["execution_count"]))
+        done = [e for e in self.events if e.get("type") == "cell_status" and e["status"] == "idle"]
+        self.assertTrue(done[-1]["aborted"])
 
 
 class TestLiveOutputs(unittest.TestCase):
@@ -370,6 +415,93 @@ class TestLiveOutputs(unittest.TestCase):
         running = self._run_printing(4)
         self.assertEqual([e["outputs"][0]["text"] for e in running], ["0\n1\n", "0\n1\n2\n3\n"])
         self.assertEqual(self._reported()[-1]["outputs"][0]["text"], "0\n1\n2\n3\n")
+
+
+class TestInputRequest(unittest.TestCase):
+    """input() reaches Neovim and the preview; the first answer goes to the kernel."""
+
+    def setUp(self):
+        self.events: list[dict] = []
+        self.session = server.NotebookSession(emit_fn=self.events.append)
+        self.session._kc = mock.Mock()
+
+    def tearDown(self):
+        self.session._kc = None
+        self.session.close()
+
+    def _ask(self, request: str):
+        self.session._handle_stdin_msg(
+            {
+                "msg_type": "input_request",
+                "header": {"msg_id": request},
+                "parent_header": {"msg_id": "run-1"},
+                "content": {"prompt": "name? ", "password": False},
+            }
+        )
+
+    def test_first_answer_wins(self):
+        self._ask("req-1")
+        self.assertIn({"type": "input_request", "request": "req-1", "prompt": "name? ", "password": False}, self.events)
+        self.assertTrue(self.session.cmd_input({"value": "Ada", "request": "req-1"})["ok"])
+        late = self.session.handle_browser_action({"action": "stdin", "value": "Bob", "request": "req-1"})
+        self.assertFalse(late["ok"])
+        self.session._kc.input.assert_called_once_with("Ada")
+        self.assertIn({"type": "input_done", "request": "req-1"}, self.events)
+
+    def test_answer_meant_for_an_earlier_request_is_dropped(self):
+        self._ask("req-1")
+        self.session.cmd_input({"value": "Ada", "request": "req-1"})
+        self._ask("req-2")
+        self.assertFalse(self.session.cmd_input({"value": "late", "request": "req-1"})["ok"])
+        self.assertEqual([mock.call("Ada")], self.session._kc.input.call_args_list)
+
+
+class TestEventMailbox(unittest.TestCase):
+    def test_a_stalled_client_keeps_only_the_latest_render_of_each_cell(self):
+        session = server.NotebookSession(emit_fn=lambda _e: None)
+        session.cmd_render({"cells": [{"cell_type": "code", "source": "a"}, {"cell_type": "code", "source": "b"}]})
+        q = session.add_sse_client()
+        for _ in range(300):
+            session._broadcast_cell(0)
+        session._broadcast_cell(1)
+        session.cmd_print({})
+        session.cells[0]["source"] = "final"
+        session._broadcast_cell(0)
+        events = []
+        while True:
+            try:
+                events.append(q.get_nowait())
+            except queue.Empty:
+                break
+        session.close()
+        self.assertEqual(["cell", "print", "cell"], [event for event, _data in events])
+        self.assertEqual(1, json.loads(events[0][1])["index"])
+        self.assertIn("final", events[2][1])
+
+
+class TestStreamText(unittest.TestCase):
+    """Stream text is stored as a terminal shows it, as Jupyter does."""
+
+    def test_progress_frames_overwritten_by_carriage_returns_are_dropped(self):
+        text = ""
+        for i in range(2000):
+            text = server._append_stream(text, f"\r{i:5d}/2000")
+        self.assertEqual(server._append_stream(text, " done\n"), " 1999/2000 done\n")
+
+    def test_same_text_whatever_the_chunks(self):
+        raw = "a\r\nloading 10%\rloading 100%\nab\bc 1\r 2\nlast\rpar"
+        shown = "a\nloading 100%\n 2 1\npart\rpar"
+        for cut in range(len(raw) + 1):
+            for cut2 in range(cut, len(raw) + 1):
+                text = ""
+                for chunk in (raw[:cut], raw[cut:cut2], raw[cut2:]):
+                    text = server._append_stream(text, chunk)
+                self.assertEqual(text, shown, (cut, cut2))
+
+    def test_wide_characters_and_escape_codes(self):
+        self.assertEqual(server._append_stream("", "日本語\rab\n"), "ab本語\n")
+        colored = "".join(f"\r\x1b[32m{p:3d}%\x1b[0m" for p in range(0, 101, 10))
+        self.assertEqual(server._append_stream("", colored + "\n"), "\x1b[32m100%\x1b[0m\n")
 
 
 class TestStdioProtocol(unittest.TestCase):

@@ -788,11 +788,18 @@ end
 --- state or its mirror here) that a save would take its outputs from.
 local function match(bufnr, stored)
   local parsed, lines = cells.snapshot(bufnr)
-  local sources = {}
-  for i, cell in ipairs(parsed) do
-    sources[i] = cells.display_source_from_lines(lines, cell)
+  local ipynb = require("ipynb-peek.ipynb")
+  local saved, sources, lead = ipynb.saved_cells(lines, parsed)
+  local matched = ipynb.match_cells(stored, saved, sources)
+  if lead then
+    -- Text above the first marker saves as a cell of its own, with no block.
+    local shifted = {}
+    for i = 1, #parsed do
+      shifted[i] = matched[i + 1]
+    end
+    matched, sources = shifted, vim.list_slice(sources, 2)
   end
-  return parsed, lines, require("ipynb-peek.ipynb").match_cells(stored, parsed, sources), sources
+  return parsed, lines, matched, sources
 end
 
 --- End of the row the cell's code ends on, the row being typed included
@@ -1136,7 +1143,8 @@ function M.attach(bufnr, nb_state)
 end
 
 --- Called when a report gave the code cell at 1-based {pos} the outputs of
---- {nb_cell}, after ipynb.lua put the stored cells in the order of {parsed}.
+--- {nb_cell}, after ipynb.lua put the stored cells in the order of {parsed},
+--- the cells a save writes.
 --- The entries follow the same way.
 function M.update(bufnr, parsed, sources, pos, nb_cell)
   local state = buffers[bufnr]
@@ -1228,6 +1236,34 @@ function M.set(bufnr, mode)
     return
   end
   enable(bufnr, nb_state)
+end
+
+local function shows_error(entry)
+  if entry.parts then
+    for _, part in ipairs(entry.parts) do
+      if part.kind == "error" then
+        return true
+      end
+    end
+    return false
+  end
+  for _, out in ipairs(type(entry.outputs) == "table" and entry.outputs or {}) do
+    if type(out) == "table" and out.output_type == "error" then
+      return true
+    end
+  end
+  return false
+end
+
+--- A function of a 0-based cell index of {bufnr}: whether the outputs that
+--- cell shows, the saved ones before any run, hold an error.
+function M.error_cells(bufnr)
+  local stored = M.is_enabled(bufnr) and buffers[bufnr] or notebook_state(bufnr)
+  local matched = stored and select(3, match(bufnr, stored)) or {}
+  return function(index)
+    local entry = matched[index + 1]
+    return entry ~= nil and shows_error(entry)
+  end
 end
 
 --- Opens the full output of the code cell at {row} in a scratch split.
