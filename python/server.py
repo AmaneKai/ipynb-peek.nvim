@@ -309,6 +309,49 @@ def sanitize_filename(name: str) -> str:
     return cleaned or "notebook"
 
 
+class _EventMailbox:
+    """A preview client's unsent events, keeping only the latest render of each cell.
+
+    A client that stops reading then holds about one render of the notebook, and
+    still ends up with the final state when it reads again.
+    """
+
+    _LATEST_ONLY = ("full", "cursor")
+
+    def __init__(self) -> None:
+        self._pending: dict[Any, tuple[str, str] | None] = {}
+        self._cond = threading.Condition()
+
+    def put(self, event: str, data: str, key: Any = None) -> None:
+        with self._cond:
+            if event == "full":
+                # A full render holds every cell.
+                self._pending = {
+                    k: v for k, v in self._pending.items()
+                    if not (isinstance(k, tuple) and k[0] == "cell")
+                }
+            if key is None:
+                key = event if event in self._LATEST_ONLY else object()
+            # A newer event of a kind goes after what is already waiting.
+            self._pending.pop(key, None)
+            self._pending[key] = (event, data)
+            self._cond.notify()
+
+    def close(self) -> None:
+        with self._cond:
+            self._pending[object()] = None
+            self._cond.notify()
+
+    def get(self, timeout: float) -> tuple[str, str] | None:
+        with self._cond:
+            if not self._cond.wait_for(lambda: self._pending, timeout):
+                raise queue.Empty
+            return self._pending.pop(next(iter(self._pending)))
+
+    def get_nowait(self) -> tuple[str, str] | None:
+        return self.get(0)
+
+
 class NotebookSession:
     """Thread-safe state for the single active notebook preview & kernel."""
 
@@ -336,7 +379,7 @@ class NotebookSession:
         self.stale_map: dict[int, dict[str, Any]] = {}
         self.exec_count_to_cell: dict[int, int] = {}
 
-        self._sse_clients: set[queue.Queue] = set()
+        self._sse_clients: set[_EventMailbox] = set()
         self._sse_lock = threading.Lock()
 
         self._km: Any = None
@@ -372,24 +415,21 @@ class NotebookSession:
 
     # --- SSE pub/sub ---
 
-    def add_sse_client(self) -> queue.Queue:
-        q: queue.Queue = queue.Queue(maxsize=256)
+    def add_sse_client(self) -> _EventMailbox:
+        q = _EventMailbox()
         with self._sse_lock:
             self._sse_clients.add(q)
         return q
 
-    def remove_sse_client(self, q: queue.Queue) -> None:
+    def remove_sse_client(self, q: _EventMailbox) -> None:
         with self._sse_lock:
             self._sse_clients.discard(q)
 
-    def broadcast_sse(self, event: str, data: str) -> None:
+    def broadcast_sse(self, event: str, data: str, key: Any = None) -> None:
         with self._sse_lock:
             clients = list(self._sse_clients)
         for q in clients:
-            try:
-                q.put_nowait((event, data))
-            except queue.Full:
-                pass
+            q.put(event, data, key)
 
     def render_notebook_html(self) -> str:
         with self.lock:
@@ -444,7 +484,7 @@ class NotebookSession:
                 app_outputs=self._app_outputs(),
                 tokens=bool(self.theme_css),
             )
-        self.broadcast_sse("cell", json.dumps({"index": idx, "html": frag}))
+        self.broadcast_sse("cell", json.dumps({"index": idx, "html": frag}), ("cell", idx))
 
     def _recompute_dag(self) -> set[int]:
         old_stale = dict(self.stale_map)
@@ -1320,10 +1360,7 @@ class NotebookSession:
         self.broadcast_sse("shutdown", "{}")
         with self._sse_lock:
             for q in list(self._sse_clients):
-                try:
-                    q.put_nowait(None)
-                except queue.Full:
-                    pass
+                q.close()
         self._stop_kernel()
 
 

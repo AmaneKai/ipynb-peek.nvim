@@ -6,6 +6,7 @@ import copy
 import http.client
 import json
 import os
+import queue
 import re
 import signal
 import socket
@@ -413,6 +414,29 @@ class TestLiveOutputs(unittest.TestCase):
         running = self._run_printing(4)
         self.assertEqual([e["outputs"][0]["text"] for e in running], ["0\n1\n", "0\n1\n2\n3\n"])
         self.assertEqual(self._reported()[-1]["outputs"][0]["text"], "0\n1\n2\n3\n")
+
+
+class TestEventMailbox(unittest.TestCase):
+    def test_a_stalled_client_keeps_only_the_latest_render_of_each_cell(self):
+        session = server.NotebookSession(emit_fn=lambda _e: None)
+        session.cmd_render({"cells": [{"cell_type": "code", "source": "a"}, {"cell_type": "code", "source": "b"}]})
+        q = session.add_sse_client()
+        for _ in range(300):
+            session._broadcast_cell(0)
+        session._broadcast_cell(1)
+        session.cmd_print({})
+        session.cells[0]["source"] = "final"
+        session._broadcast_cell(0)
+        events = []
+        while True:
+            try:
+                events.append(q.get_nowait())
+            except queue.Empty:
+                break
+        session.close()
+        self.assertEqual(["cell", "print", "cell"], [event for event, _data in events])
+        self.assertEqual(1, json.loads(events[0][1])["index"])
+        self.assertIn("final", events[2][1])
 
 
 class TestStreamText(unittest.TestCase):
