@@ -27,6 +27,10 @@ import dag
 import render
 
 MAX_POST_BYTES = 1_048_576
+# Seconds a client may stall a read; the event stream writes a heartbeat well within it.
+HTTP_TIMEOUT = 30
+# How far past the known cells an execute may reach before the next sync catches up.
+MAX_UNSYNCED_CELLS = 1000
 # Seconds a cell's changed outputs wait before Neovim hears of them, so a fast
 # stream reaches the editor as a few events rather than one per chunk.
 LIVE_OUTPUTS_INTERVAL = 0.1
@@ -84,7 +88,7 @@ def _safe_int(val: Any, default: int | None = None) -> int | None:
         return default
     try:
         return int(val)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return default
 
 
@@ -1018,6 +1022,10 @@ class NotebookSession:
         idx = _safe_int(msg.get("index"))
         if idx is None or idx < 0:
             return {"ok": False, "error": "index must be a non-negative integer"}
+        with self.lock:
+            known = len(self.cells)
+        if idx > known + MAX_UNSYNCED_CELLS:
+            return {"ok": False, "error": f"cell index {idx} is out of range"}
         code = _normalize_src(msg.get("code", ""))
         try:
             self._ensure_kernel()
@@ -1207,7 +1215,7 @@ class NotebookSession:
             "export": self.cmd_export,
             "print": self.cmd_print,
         }
-        fn = handlers.get(cmd)
+        fn = handlers.get(cmd) if isinstance(cmd, str) else None
         if fn is None:
             return {"ok": False, "error": f"unknown command: {cmd}"}
         try:
@@ -1230,6 +1238,7 @@ class NotebookSession:
 def make_handler(session: NotebookSession):
     class Handler(BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
+        timeout = HTTP_TIMEOUT
 
         def log_message(self, format: str, *args: Any) -> None:
             return

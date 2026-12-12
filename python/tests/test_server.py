@@ -310,6 +310,10 @@ class TestHTTPAndSecurity(unittest.TestCase):
         self.assertFalse(self.session.cmd_render({"notebook": "[]"})["ok"])
         self.assertFalse(self.session.cmd_sync({"cells": "not-a-list"})["ok"])
         self.assertFalse(self.session.cmd_execute({"index": -1, "code": "1"})["ok"])
+        self.assertFalse(self.session.cmd_execute({"index": 10**9, "code": "1"})["ok"])
+        self.assertFalse(self.session.cmd_execute({"index": float("inf"), "code": "1"})["ok"])
+        self.assertFalse(self.session.dispatch({"type": ["render"]})["ok"])
+        self.assertEqual(server.make_handler(self.session).timeout, server.HTTP_TIMEOUT)
 
     def test_duration_leaves_out_the_time_queued_behind_another_cell(self):
         self.session.cmd_render({"cells": [{"cell_type": "code", "source": "a"}]})
