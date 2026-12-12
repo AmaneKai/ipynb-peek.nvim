@@ -228,6 +228,23 @@ describe("M.open / M.close regressions", function()
     assert.are.equal(second, live().bufnr)
   end)
 
+  it("starts nothing for a notebook that could not be read", function()
+    local bufnr = make_buffer({ '{"cells": [' }, vim.fn.tempname() .. ".ipynb")
+    vim.b[bufnr].ipynb_read_error = "invalid JSON"
+    local orig_notify = vim.notify
+    local warned = {}
+    vim.notify = function(msg)
+      table.insert(warned, msg)
+    end
+    M.open()
+    M.start()
+    M.run_all()
+    vim.notify = orig_notify
+    assert.are.equal(0, server_start_calls)
+    assert.are.equal(3, #warned)
+    assert.is_truthy(warned[1]:find("could not be read", 1, true))
+  end)
+
   it("does not trigger render on BufEnter or BufWritePost (uses sync on save)", function()
     local bufnr = make_buffer({ "# %%", "x = 1" }, vim.fn.tempname() .. ".ipynb")
     M.open()

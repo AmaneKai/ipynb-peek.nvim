@@ -180,6 +180,18 @@ local function is_notebook(bufnr)
   return vim.api.nvim_buf_get_name(bufnr):match("%.ipynb$") ~= nil
 end
 
+--- True, with the reason notified, when `bufnr` shows an unreadable .ipynb as text.
+local function refuse_raw_text(bufnr)
+  if not vim.b[bufnr].ipynb_read_error then
+    return false
+  end
+  vim.notify(
+    "[ipynb-peek] this notebook could not be read and shows as plain text; fix the file and reload it",
+    vim.log.levels.WARN
+  )
+  return true
+end
+
 --- True when `bufnr` is a notebook that gets a session of its own.
 local function own_session(bufnr)
   return session.per_notebook and is_notebook(bufnr)
@@ -319,6 +331,9 @@ end
 
 --- `bufnr`'s session when its server is ready, else nil with the reason notified.
 local function require_session(bufnr)
+  if refuse_raw_text(bufnr) then
+    return nil
+  end
   local sess = session.get(bufnr)
   if not sess then
     if session.count() == 0 then
@@ -352,6 +367,9 @@ local start_session
 --- render, or queues it until then (starting the server first with
 --- `start_on_run`). False when the request was refused, with the reason notified.
 local function with_session(bufnr, fn)
+  if refuse_raw_text(bufnr) then
+    return false
+  end
   local sess = session.get(bufnr)
   if session.owns(bufnr) and not sess.rendered then
     table.insert(sess.ready_queue, fn)
@@ -394,6 +412,9 @@ function M.run_cell(advance)
   local bufnr = vim.api.nvim_get_current_buf()
   local win = vim.api.nvim_get_current_win()
   local line = vim.api.nvim_win_get_cursor(win)[1]
+  if refuse_raw_text(bufnr) then
+    return
+  end
   local parsed, lines = cells.snapshot(bufnr)
   local index, cell = cells.cell_index_at(parsed, line)
   -- stepping over a markdown or raw cell runs nothing, so it needs no server
@@ -591,6 +612,9 @@ end
 
 function M.run_all()
   local bufnr = vim.api.nvim_get_current_buf()
+  if refuse_raw_text(bufnr) then
+    return
+  end
   local parsed = cells.parse(bufnr)
   if warn_if_unparseable(parsed) then
     return
@@ -1404,6 +1428,9 @@ end
 --- Opens the notebook's preview, starting its session first when it has none.
 function M.open()
   local bufnr = vim.api.nvim_get_current_buf()
+  if refuse_raw_text(bufnr) then
+    return
+  end
   if session.owns(bufnr) then
     local sess = session.get(bufnr)
     if sess.preview_on_ready or (sess.preview_open and M.config.browser ~= "app") then
@@ -1434,6 +1461,9 @@ end
 --- Starts the session without a preview; M.open() adds one later.
 function M.start()
   local bufnr = vim.api.nvim_get_current_buf()
+  if refuse_raw_text(bufnr) then
+    return
+  end
   if session.owns(bufnr) then
     vim.notify("[ipynb-peek] the session for this notebook is already running", vim.log.levels.INFO)
     return
