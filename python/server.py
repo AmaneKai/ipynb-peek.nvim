@@ -857,10 +857,6 @@ class NotebookSession:
             # Time the cell from when the kernel starts it, not from when it was queued.
             run_info["start_time"] = time.monotonic()
             cell["status"] = "busy"
-            cell["has_error"] = False
-            cell["outputs"] = []
-            cell["duration_ms"] = None
-            self._queue_live_outputs(idx)
             self.emit({"type": "cell_status", **self._cell_status_payload(idx)})
             self._broadcast_cell(idx)
             return
@@ -868,20 +864,26 @@ class NotebookSession:
             return
 
         cell["status"] = "idle"
-        cell["duration_ms"] = int((time.monotonic() - run_info["start_time"]) * 1000)
         self._running_msgs.pop(parent_id, None)
         self._pending_clear.discard(idx)
         self._live_due.pop(idx, None)
-        ec = cell.get("execution_count")
-        if ec is not None:
-            self.exec_count_to_cell[int(ec)] = idx
-        self.exec_state[idx] = {
-            "executed_hash": run_info["code_hash"],
-            "execution_count": ec,
-            "has_error": bool(cell.get("has_error", False)),
-        }
+        # A request aborted behind an error or interrupt goes busy and idle with nothing
+        # between, and leaves the cell as it was.
+        aborted = not run_info.get("started")
+        if not aborted:
+            cell["duration_ms"] = int((time.monotonic() - run_info["start_time"]) * 1000)
+            ec = cell.get("execution_count")
+            if ec is not None:
+                self.exec_count_to_cell[int(ec)] = idx
+            self.exec_state[idx] = {
+                "executed_hash": run_info["code_hash"],
+                "execution_count": ec,
+                "has_error": bool(cell.get("has_error", False)),
+            }
         changed_stale = self._recompute_dag()
         status_payload = self._cell_status_payload(idx)
+        if aborted:
+            status_payload["aborted"] = True
         # Display handles it updated in other cells are done changing as well.
         running = {info["index"] for info in self._running_msgs.values()}
         self._report_live_outputs([i for i in self._live_due if i not in running])
@@ -1012,6 +1014,15 @@ class NotebookSession:
             idx = run_info["index"]
             if not (0 <= idx < len(self.cells)):
                 return
+            if msg_type in ("execute_input", "clear_output", "stream", "execute_result",
+                            "display_data", "error") and not run_info.get("started"):
+                # The kernel took the request: last run's outputs make way for this one's.
+                run_info["started"] = True
+                cell = self.cells[idx]
+                cell["has_error"] = False
+                cell["outputs"] = []
+                cell["duration_ms"] = None
+                self._queue_live_outputs(idx)
             if msg_type == "status":
                 self._on_iopub_status(parent_id, run_info, content)
             elif msg_type == "execute_input":
@@ -1054,8 +1065,6 @@ class NotebookSession:
                 self.cells.append(_make_cell(len(self.cells)))
             self.cells[idx]["source"] = code
             self.cells[idx]["status"] = "busy"
-            self.cells[idx]["has_error"] = False
-            self.cells[idx]["outputs"] = []
             msg_id = self._kc.execute(code, allow_stdin=True)
             self._running_msgs[msg_id] = {
                 "index": idx,

@@ -338,11 +338,31 @@ class TestHTTPAndSecurity(unittest.TestCase):
         self.session.cmd_render({"cells": [{"cell_type": "code", "source": "a"}]})
         queued_at = time.monotonic() - 5.0
         self.session._running_msgs["p"] = {"index": 0, "code_hash": "h", "start_time": queued_at}
+        for msg_type, content in (
+            ("status", {"execution_state": "busy"}),
+            ("execute_input", {"execution_count": 1}),
+            ("status", {"execution_state": "idle"}),
+        ):
+            self.session._handle_iopub_msg(
+                {"parent_header": {"msg_id": "p"}, "msg_type": msg_type, "content": content}
+            )
+        self.assertLess(self.session.cells[0]["duration_ms"], 1000)
+
+    def test_queued_run_the_kernel_aborts_leaves_its_cell_as_it_was(self):
+        saved = {"output_type": "stream", "name": "stdout", "text": "old\n"}
+        self.session.cmd_render(
+            {"cells": [{"cell_type": "code", "source": "a", "execution_count": 3, "outputs": [saved]}]}
+        )
+        self.session._running_msgs["p"] = {"index": 0, "code_hash": "h", "start_time": 0.0}
+        self.events.clear()
         for state in ("busy", "idle"):
             self.session._handle_iopub_msg(
                 {"parent_header": {"msg_id": "p"}, "msg_type": "status", "content": {"execution_state": state}}
             )
-        self.assertLess(self.session.cells[0]["duration_ms"], 1000)
+        cell = self.session.cells[0]
+        self.assertEqual(([saved], 3), (cell["outputs"], cell["execution_count"]))
+        done = [e for e in self.events if e.get("type") == "cell_status" and e["status"] == "idle"]
+        self.assertTrue(done[-1]["aborted"])
 
 
 class TestLiveOutputs(unittest.TestCase):
