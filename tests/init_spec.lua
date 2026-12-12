@@ -575,3 +575,16 @@ describe("kernel_per_notebook", function()
     assert.is_nil(live())
   end)
 end)
+
+describe("setup keymaps = false", function()
+  it("sets no default keys instead of raising", function()
+    local saved = vim.deepcopy(M.config)
+    M.setup({ keymaps = false })
+    local bufnr = make_buffer({ "# %%", "1" }, vim.fn.tempname() .. ".ipynb")
+    vim.api.nvim_exec_autocmds("BufEnter", { buffer = bufnr })
+    M.config = saved
+    for _, map in ipairs(vim.api.nvim_buf_get_keymap(bufnr, "n")) do
+      assert.is_nil((map.desc or ""):match("^ipynb%-peek: run"))
+    end
+  end)
+end)

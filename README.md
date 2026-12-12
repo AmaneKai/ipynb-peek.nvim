@@ -126,7 +126,7 @@ require("ipynb-peek").setup({
     edge = false,            -- text at the right end of every output row
     margin = 0,              -- columns left free at the right
   },
-  keymaps = {
+  keymaps = {                -- false turns off all of these
     open = "<leader>jo",
     close = "<leader>jc",
     run_cell = "<leader>jr",

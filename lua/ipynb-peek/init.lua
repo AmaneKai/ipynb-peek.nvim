@@ -143,6 +143,9 @@ function M.setup(opts)
     opts = vim.tbl_extend("force", opts, { output = { enable = opts.output } })
   end
   M.config = vim.tbl_deep_extend("force", M.config, opts)
+  if M.config.keymaps == false then
+    M.config.keymaps = {}
+  end
   session.per_notebook = M.config.kernel_per_notebook == true
   local colors, bad = theme.clean(M.config.theme_colors)
   M.config.theme_colors = colors
