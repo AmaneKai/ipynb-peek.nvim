@@ -329,7 +329,8 @@ class TestHTTPAndSecurity(unittest.TestCase):
     def test_kernel_that_never_gets_ready_is_shut_down(self):
         km = mock.Mock()
         km.client.return_value.wait_for_ready.side_effect = RuntimeError("timed out")
-        with mock.patch("jupyter_client.KernelManager", return_value=km):
+        fake = mock.Mock(KernelManager=mock.Mock(return_value=km))
+        with mock.patch.dict(sys.modules, {"jupyter_client": fake}):
             reply = self.session.cmd_execute({"index": 0, "code": "1"})
         self.assertFalse(reply["ok"])
         km.shutdown_kernel.assert_called_once_with(now=True)
