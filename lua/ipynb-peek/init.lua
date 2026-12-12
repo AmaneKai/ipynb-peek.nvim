@@ -518,7 +518,7 @@ local function cancel_run_all(sess, message)
   run.generation = run.generation + 1
   run.waiters = {}
   if had_waiters and message then
-    local text = labeled(sess, "run cancelled: " .. message)
+    local text = labeled(sess, "run canceled: " .. message)
     vim.schedule(function()
       vim.notify(text, vim.log.levels.WARN)
     end)
