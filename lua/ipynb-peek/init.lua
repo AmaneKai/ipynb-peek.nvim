@@ -436,6 +436,7 @@ local function first_code_cell_index(parsed)
 end
 
 local function jump_cell(direction)
+  local win = vim.api.nvim_get_current_win()
   local bufnr = vim.api.nvim_get_current_buf()
   local line = vim.api.nvim_win_get_cursor(0)[1]
   local parsed = cells.parse(bufnr)
@@ -446,7 +447,7 @@ local function jump_cell(direction)
   if index == nil then
     local first_idx = direction == "next" and first_code_cell_index(parsed) or nil
     if first_idx ~= nil then
-      cells.jump_to_cell_in_window(nil, bufnr, first_idx, 1, false)
+      cells.jump_to_cell_in_window(win, bufnr, first_idx, 1, false)
     end
     return
   end
@@ -466,7 +467,7 @@ local function jump_cell(direction)
       remaining = remaining - 1
     end
   end
-  cells.jump_to_cell_in_window(nil, bufnr, target_idx, 1, false)
+  cells.jump_to_cell_in_window(win, bufnr, target_idx, 1, false)
 end
 
 function M.jump_to_next_cell()
@@ -478,6 +479,7 @@ function M.jump_to_previous_cell()
 end
 
 function M.jump_to_cell(target)
+  local win = vim.api.nvim_get_current_win()
   local bufnr = vim.api.nvim_get_current_buf()
   local parsed = cells.parse(bufnr)
   if warn_if_unparseable(parsed) then
@@ -493,7 +495,7 @@ function M.jump_to_cell(target)
       )
       return
     end
-    cells.jump_to_cell_in_window(nil, bufnr, number - 1, 1, false)
+    cells.jump_to_cell_in_window(win, bufnr, number - 1, 1, false)
   end
 
   if target ~= nil then
@@ -1090,13 +1092,13 @@ local function handle_event(sess, decoded)
   end
   local etype = decoded.type
   if etype == "jump_cell_line" then
-    cells.jump_to_cell_in_window(nil, bufnr, decoded.cell_index, decoded.line_offset, true)
+    cells.jump_to_cell_in_window(notebook_win(bufnr), bufnr, decoded.cell_index, decoded.line_offset, true)
   elseif etype == "preview_line" and decoded.source == "focus" then
     focus_preview(sess, decoded)
   elseif etype == "preview_line" then
     follow_preview(sess, decoded)
   elseif etype == "goto_cell" then
-    cells.jump_to_cell_in_window(nil, bufnr, decoded.index, 1, true)
+    cells.jump_to_cell_in_window(notebook_win(bufnr), bufnr, decoded.index, 1, true)
   elseif etype == "open_file" then
     open_file_at(decoded.path, decoded.line)
   elseif etype == "kernel" then
