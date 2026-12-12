@@ -180,18 +180,9 @@ function M.owns(bufnr)
   return sess ~= nil and (sess.state == "starting" or sess.state == "active")
 end
 
---- The session whose state `bufnr` shows: its own, or the one running when
---- sessions are not per notebook.
-function M.shown(bufnr)
-  if M.per_notebook then
-    return M.get(bufnr)
-  end
-  return M.recent()
-end
-
---- The runtime `bufnr` shows, or an empty one when there is none.
+--- The runtime of `bufnr`'s session, or an empty one when it has none.
 function M.runtime_of(bufnr)
-  local sess = M.shown(bufnr)
+  local sess = M.get(bufnr)
   return sess and sess.runtime or EMPTY_RUNTIME
 end
 
