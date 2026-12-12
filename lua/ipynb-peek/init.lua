@@ -434,6 +434,13 @@ function M.run_cell(advance)
     return
   end
   local source = cells.source_from_lines(lines, cell)
+  -- an empty cell runs nothing and keeps no count, as in Jupyter
+  if source:match("^%s*$") then
+    if advance then
+      advance_from(win, bufnr, parsed, lines, index)
+    end
+    return
+  end
   local accepted = with_session(bufnr, function(sess)
     sess.client:request("execute", { index = index, code = source }, function(decoded)
       if not decoded.ok then
@@ -556,8 +563,9 @@ local function build_exec_queue(bufnr, indices)
   local queue = {}
   for _, idx in ipairs(indices) do
     local cell = parsed[idx + 1]
-    if cell and cell.cell_type == "code" then
-      table.insert(queue, { index = idx, source = cells.source_from_lines(lines, cell) })
+    local source = cell and cell.cell_type == "code" and cells.source_from_lines(lines, cell)
+    if source and not source:match("^%s*$") then
+      table.insert(queue, { index = idx, source = source })
     end
   end
   return queue

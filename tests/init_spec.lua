@@ -311,6 +311,24 @@ describe("M.open / M.close regressions", function()
     assert.are.equal("audit", requests[2].fields.kind)
   end)
 
+  it("sends no empty code cell to the kernel", function()
+    make_buffer({ "# %%", "", "# %%", "x = 1", "# %%", "  " }, vim.fn.tempname() .. ".ipynb")
+    M.start()
+    last_start_opts.on_ready()
+    requests = {}
+    vim.api.nvim_win_set_cursor(0, { 2, 0 })
+    M.run_cell_and_advance()
+    assert.are.equal(4, vim.api.nvim_win_get_cursor(0)[1])
+    M.run_all()
+    local sent = {}
+    for _, req in ipairs(requests) do
+      if req.cmd == "execute" then
+        table.insert(sent, req.fields.index)
+      end
+    end
+    assert.are.same({ 1 }, sent)
+  end)
+
   it("run all stops at a cell the kernel aborted", function()
     make_buffer({ "# %%", "1", "# %%", "2" }, vim.fn.tempname() .. ".ipynb")
     M.start()
