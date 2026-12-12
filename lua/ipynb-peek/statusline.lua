@@ -1,6 +1,5 @@
 --- Statusline component for lualine / heirline / plain 'statusline'.
 local session = require("ipynb-peek.session")
-local runtime = require("ipynb-peek.runtime")
 
 local M = {}
 
@@ -34,6 +33,16 @@ local function stop_timer(timer)
   end
 end
 
+--- True while any active session has a cell running.
+local function any_busy()
+  for _, sess in ipairs(session.list()) do
+    if sess:is_active() and sess.runtime:busy() ~= nil then
+      return true
+    end
+  end
+  return false
+end
+
 local function ensure_redraw_timer(busy)
   if busy and not redraw_timer then
     local timer = uv.new_timer()
@@ -43,10 +52,12 @@ local function ensure_redraw_timer(busy)
         if not timer or timer:is_closing() then
           return
         end
-        if runtime.busy() == nil or not session.is_active() then
+        if not any_busy() then
           stop_timer(timer)
         end
-        vim.cmd.redrawstatus()
+        -- with a session per notebook, every window, so a busy notebook
+        -- beside the current one ticks too
+        vim.cmd.redrawstatus({ bang = session.per_notebook })
       end)
     end)
   elseif not busy and redraw_timer then
@@ -54,21 +65,55 @@ local function ensure_redraw_timer(busy)
   end
 end
 
-function M.kernel_status()
-  local active = session.is_active()
-  local _, busy_ms = runtime.busy()
-  ensure_redraw_timer(active and busy_ms ~= nil)
+--- The buffer a component is drawn for: `bufnr` when given, else the buffer of
+--- the window whose statusline is being drawn, else the current one.
+local function drawn_buf(bufnr)
+  -- statusline plugins call components with their own tables
+  if type(bufnr) == "number" then
+    return bufnr
+  end
+  local win = vim.g.statusline_winid
+  if type(win) == "number" and vim.api.nvim_win_is_valid(win) then
+    return vim.api.nvim_win_get_buf(win)
+  end
+  return vim.api.nvim_get_current_buf()
+end
+
+--- With a session per notebook, a notebook shows its own (none when it has
+--- none) and any other buffer the most recently used one.
+local function shown(bufnr)
+  bufnr = drawn_buf(bufnr)
+  local own = session.shown(bufnr)
+  if own or not session.per_notebook or not vim.api.nvim_buf_is_valid(bufnr) then
+    return own
+  end
+  if vim.api.nvim_buf_get_name(bufnr):match("%.ipynb$") then
+    return nil
+  end
+  return session.recent()
+end
+
+--- Kernel state of `bufnr`'s session (default: the buffer being drawn).
+function M.kernel_status(bufnr)
+  local sess = shown(bufnr)
+  ensure_redraw_timer(any_busy())
+  if not (sess and sess:is_active()) then
+    return M.format({ active = false })
+  end
+  local rt = sess.runtime
+  local _, busy_ms = rt:busy()
   return M.format({
-    active = active,
-    name = runtime.kernel.name,
-    running = runtime.kernel.running,
+    active = true,
+    name = rt.kernel.name,
+    running = rt.kernel.running,
     busy_ms = busy_ms,
-    stale_count = runtime.stale_count(),
+    stale_count = rt:stale_count(),
   })
 end
 
-function M.is_active()
-  return session.is_active()
+function M.is_active(bufnr)
+  local sess = shown(bufnr)
+  return sess ~= nil and sess:is_active()
 end
 
 return M

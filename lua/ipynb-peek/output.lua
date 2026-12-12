@@ -4,7 +4,6 @@
 --- ipynb.lua keeps; buffer text and the saved file are untouched.
 local cells = require("ipynb-peek.cells")
 local image = require("ipynb-peek.image")
-local runtime = require("ipynb-peek.runtime")
 local session = require("ipynb-peek.session")
 local uv = vim.uv or vim.loop
 
@@ -846,14 +845,15 @@ local function draw(bufnr, insert, now)
   local hold = held(bufnr, insert)
   local parsed, lines, matched = match(bufnr, state)
   state.hold, state.lines, state.tick = hold, lines, vim.api.nvim_buf_get_changedtick(bufnr)
-  local running = session.is_active() and session.bufnr == bufnr
+  local sess = session.get(bufnr)
+  local running = sess ~= nil and sess:is_active()
   local inline = opts.images == "inline"
   local header = type(opts.header) == "function"
   local shown, used = {}, {}
   for i, cell in ipairs(parsed) do
     local entry = matched[i]
     if entry and cell.cell_type == "code" and #entry.parts > 0 then
-      local follow = running and runtime.is_busy(i - 1)
+      local follow = running and sess.runtime:is_busy(i - 1)
       local moved = header and entry.index ~= i
       local row, col = anchor(lines, cell, hold)
       local edge = edge_at(bufnr, i, row + 1)

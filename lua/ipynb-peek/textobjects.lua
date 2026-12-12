@@ -4,7 +4,7 @@
 ---   ]e / [e   next / previous cell whose last run errored
 ---   ]s / [s   next / previous stale cell
 local cells = require("ipynb-peek.cells")
-local runtime = require("ipynb-peek.runtime")
+local session = require("ipynb-peek.session")
 
 local M = {}
 
@@ -111,7 +111,10 @@ end
 function M.jump_error(direction)
   local bufnr = vim.api.nvim_get_current_buf()
   local line = vim.api.nvim_win_get_cursor(0)[1]
-  local target = M.error_target(cells.parse(bufnr), line, direction, runtime.has_error)
+  local rt = session.runtime_of(bufnr)
+  local target = M.error_target(cells.parse(bufnr), line, direction, function(index)
+    return rt:has_error(index)
+  end)
   if target then
     vim.api.nvim_win_set_cursor(0, { target, 0 })
   else
@@ -122,7 +125,10 @@ end
 function M.jump_stale(direction)
   local bufnr = vim.api.nvim_get_current_buf()
   local line = vim.api.nvim_win_get_cursor(0)[1]
-  local target = M.stale_target(cells.parse(bufnr), line, direction, runtime.is_stale)
+  local rt = session.runtime_of(bufnr)
+  local target = M.stale_target(cells.parse(bufnr), line, direction, function(index)
+    return rt:is_stale(index)
+  end)
   if target then
     vim.api.nvim_win_set_cursor(0, { target, 0 })
   else

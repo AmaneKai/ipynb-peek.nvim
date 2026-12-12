@@ -125,4 +125,46 @@ describe("browser.open with browser = 'app'", function()
     assert.is_true(vim.tbl_contains(spawned[1], "--user-data-dir=" .. data_dir))
     assert.are.same({ 1 }, stopped)
   end)
+
+  it("gives each notebook slot its own window and profile", function()
+    local url = "http://127.0.0.1:8899/?token=tok"
+    local state = vim.fn.tempname()
+    local spawned, stopped = {}, {}
+    local orig_jobstart, orig_jobwait = vim.fn.jobstart, vim.fn.jobwait
+    local orig_jobstop = vim.fn.jobstop
+    local orig_executable, orig_stdpath, orig_notify = vim.fn.executable, vim.fn.stdpath, vim.notify
+    vim.fn.jobstart = function(cmd)
+      table.insert(spawned, cmd)
+      return #spawned
+    end
+    vim.fn.jobwait = function(jobs)
+      return { vim.tbl_contains(stopped, jobs[1]) and 0 or -1 }
+    end
+    vim.fn.jobstop = function(id)
+      table.insert(stopped, id)
+    end
+    vim.fn.executable = function(exe)
+      return exe == "chromium" and 1 or 0
+    end
+    vim.fn.stdpath = function()
+      return state
+    end
+    vim.notify = function() end
+
+    browser.open(url, "app", nil, 1)
+    browser.open(url, "app", nil, 2)
+    browser.close(1)
+    local running = { browser.app_running(1), browser.app_running(2) }
+    browser.close()
+
+    vim.fn.jobstart, vim.fn.jobwait, vim.fn.jobstop = orig_jobstart, orig_jobwait, orig_jobstop
+    vim.fn.executable, vim.fn.stdpath, vim.notify = orig_executable, orig_stdpath, orig_notify
+
+    local data_dir = state .. "/ipynb-peek/browser"
+    assert.are.equal(2, #spawned)
+    assert.is_true(vim.tbl_contains(spawned[1], "--user-data-dir=" .. data_dir))
+    assert.is_true(vim.tbl_contains(spawned[2], "--user-data-dir=" .. data_dir .. "-2"))
+    assert.are.same({ false, true }, running)
+    assert.are.same({ 1, 2 }, stopped)
+  end)
 end)
