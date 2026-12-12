@@ -78,6 +78,100 @@ function M.is_marker(line)
   return type(line) == "string" and match_marker(line) ~= nil
 end
 
+local leader_aug = vim.api.nvim_create_augroup("IpynbPeekMarkerLeader", { clear = true })
+
+--- bufnr -> token of the change listener attach() left on it. A listener whose
+--- token was replaced detaches on its next call.
+local listeners = {}
+
+--- Python's 'comments' take a marker for a comment, so with "o" or "r" in
+--- 'formatoptions' a row opened from one by o, O or Enter starts with "# ".
+--- Clears that leader when the row lands in a code cell or before the first
+--- marker; markdown and raw rows are stored as "# " comments and keep it, as
+--- do rows opened from ordinary comments.
+function M.attach(bufnr)
+  vim.api.nvim_clear_autocmds({ group = leader_aug, buffer = bufnr })
+  local token = {}
+  listeners[bufnr] = token
+  -- row and changedtick of the last change when it added exactly one row
+  local opened
+  local seen_row
+
+  vim.api.nvim_buf_attach(bufnr, false, {
+    on_lines = function(_, _, tick, first, last, new_last)
+      if listeners[bufnr] ~= token then
+        return true
+      end
+      opened = nil
+      if new_last == last + 1 then
+        -- o and O insert a row; Enter splits one and the tail is the new row
+        if last == first then
+          opened = { row = first + 1, tick = tick }
+        elseif last == first + 1 then
+          opened = { row = first + 2, tick = tick }
+        end
+      end
+    end,
+    on_detach = function()
+      if listeners[bufnr] == token then
+        listeners[bufnr] = nil
+      end
+    end,
+  })
+
+  local function note()
+    if vim.api.nvim_get_current_buf() == bufnr then
+      seen_row = vim.api.nvim_win_get_cursor(0)[1]
+    end
+  end
+
+  -- o, O and Enter reach Insert mode with no Normal-mode event in between,
+  -- so a row added before one fires was not opened by them
+  local function forget()
+    opened = nil
+    note()
+  end
+
+  local function clear_opened_leader()
+    if vim.api.nvim_get_current_buf() ~= bufnr then
+      return
+    end
+    local row = vim.api.nvim_win_get_cursor(0)[1]
+    if
+      seen_row
+      and opened
+      and opened.row == row
+      and opened.tick == vim.api.nvim_buf_get_changedtick(bufnr)
+    then
+      -- o and Enter open the row below the cursor's old row, O the row above it
+      local from = (row == seen_row + 1 and row - 1) or (row == seen_row and row + 1)
+      local text = vim.api.nvim_buf_get_lines(bufnr, row - 1, row, false)[1]
+      local source = from and vim.api.nvim_buf_get_lines(bufnr, from - 1, from, false)[1]
+      if source and text:match("^#%s*$") and match_marker(source) then
+        local _, cell = M.cell_index_at(M.snapshot(bufnr), row)
+        if not cell or cell.cell_type == "code" then
+          vim.api.nvim_buf_set_text(bufnr, row - 1, 0, row - 1, #text, {})
+          vim.api.nvim_win_set_cursor(0, { row, 0 })
+        end
+      end
+    end
+    opened = nil
+    note()
+  end
+
+  vim.api.nvim_create_autocmd({ "CursorMoved", "TextChanged" }, {
+    group = leader_aug,
+    buffer = bufnr,
+    callback = forget,
+  })
+  vim.api.nvim_create_autocmd({ "InsertEnter", "CursorMovedI", "TextChangedI" }, {
+    group = leader_aug,
+    buffer = bufnr,
+    callback = clear_opened_leader,
+  })
+  note()
+end
+
 --- Pure line-array parser (no buffer required). Returns an array of
 --- { start_line, end_line, cell_type, tags, editable, deletable } (1-based inclusive).
 function M.parse_lines(lines)

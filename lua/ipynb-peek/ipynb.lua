@@ -892,6 +892,7 @@ function M.read_buffer(bufnr, path)
     vim.bo[bufnr].readonly = true
   end
   cells.invalidate(bufnr)
+  cells.attach(bufnr)
   output.attach(bufnr, state)
 end
 
