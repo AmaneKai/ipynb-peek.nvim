@@ -416,6 +416,45 @@ class TestLiveOutputs(unittest.TestCase):
         self.assertEqual(self._reported()[-1]["outputs"][0]["text"], "0\n1\n2\n3\n")
 
 
+class TestInputRequest(unittest.TestCase):
+    """input() reaches Neovim and the preview; the first answer goes to the kernel."""
+
+    def setUp(self):
+        self.events: list[dict] = []
+        self.session = server.NotebookSession(emit_fn=self.events.append)
+        self.session._kc = mock.Mock()
+
+    def tearDown(self):
+        self.session._kc = None
+        self.session.close()
+
+    def _ask(self, request: str):
+        self.session._handle_stdin_msg(
+            {
+                "msg_type": "input_request",
+                "header": {"msg_id": request},
+                "parent_header": {"msg_id": "run-1"},
+                "content": {"prompt": "name? ", "password": False},
+            }
+        )
+
+    def test_first_answer_wins(self):
+        self._ask("req-1")
+        self.assertIn({"type": "input_request", "request": "req-1", "prompt": "name? ", "password": False}, self.events)
+        self.assertTrue(self.session.cmd_input({"value": "Ada", "request": "req-1"})["ok"])
+        late = self.session.handle_browser_action({"action": "stdin", "value": "Bob", "request": "req-1"})
+        self.assertFalse(late["ok"])
+        self.session._kc.input.assert_called_once_with("Ada")
+        self.assertIn({"type": "input_done", "request": "req-1"}, self.events)
+
+    def test_answer_meant_for_an_earlier_request_is_dropped(self):
+        self._ask("req-1")
+        self.session.cmd_input({"value": "Ada", "request": "req-1"})
+        self._ask("req-2")
+        self.assertFalse(self.session.cmd_input({"value": "late", "request": "req-1"})["ok"])
+        self.assertEqual([mock.call("Ada")], self.session._kc.input.call_args_list)
+
+
 class TestEventMailbox(unittest.TestCase):
     def test_a_stalled_client_keeps_only_the_latest_render_of_each_cell(self):
         session = server.NotebookSession(emit_fn=lambda _e: None)

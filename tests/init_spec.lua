@@ -383,6 +383,24 @@ describe("M.open / M.close regressions", function()
     assert.are.equal("hi\n", table.concat(saved[2].outputs[1].text))
   end)
 
+  it("asks for input() in Neovim and sends the answer for that request", function()
+    make_buffer({ "# %%", "input()" }, vim.fn.tempname() .. ".ipynb")
+    M.start()
+    last_start_opts.on_ready()
+    requests = {}
+    local orig_input = vim.ui.input
+    local asked
+    vim.ui.input = function(opts, on_confirm)
+      asked = opts.prompt
+      on_confirm("Ada")
+    end
+    last_start_opts.on_event({ type = "input_request", request = "r1", prompt = "name? ", password = false })
+    vim.ui.input = orig_input
+    assert.are.equal("name? ", asked)
+    assert.are.equal("input", requests[1].cmd)
+    assert.are.same({ value = "Ada", request = "r1" }, requests[1].fields)
+  end)
+
   it("run all stops at a cell the kernel aborted", function()
     make_buffer({ "# %%", "1", "# %%", "2" }, vim.fn.tempname() .. ".ipynb")
     M.start()

@@ -1296,6 +1296,41 @@ local function focus_preview(sess, decoded)
   })
 end
 
+--- Asks for the kernel's input() or getpass here, as the preview does. The server
+--- takes the first answer from either side and drops the other. A canceled prompt
+--- answers "", as Jupyter frontends do, so the cell goes on.
+local function ask_input(sess, request)
+  sess.input_request = request
+  if sess.input_prompt_open then
+    return
+  end
+  sess.input_prompt_open = true
+  local function answer(value)
+    sess.input_prompt_open = false
+    if not sess:is_current() then
+      return
+    end
+    if sess.input_request == request then
+      sess.input_request = nil
+      sess.client:request("input", { value = value or "", request = request.request })
+      return
+    end
+    if value ~= nil then
+      say(sess, "input was answered elsewhere; this answer was not sent", vim.log.levels.WARN)
+    end
+    if sess.input_request then
+      ask_input(sess, sess.input_request)
+    end
+  end
+  local prompt = type(request.prompt) == "string" and request.prompt or ""
+  if request.password then
+    local ok, value = pcall(vim.fn.inputsecret, prompt)
+    answer(ok and value or nil)
+  else
+    vim.ui.input({ prompt = prompt }, answer)
+  end
+end
+
 local function take_cell_status(sess, decoded)
   local was_busy = sess.runtime:is_busy(decoded.index)
   sess.runtime:set_cell(decoded)
@@ -1390,6 +1425,12 @@ local function handle_event(sess, decoded)
       end
     end
     settle_waiter_from_all(sess, decoded.cells)
+  elseif etype == "input_request" then
+    ask_input(sess, decoded)
+  elseif etype == "input_done" then
+    if sess.input_request and sess.input_request.request == decoded.request then
+      sess.input_request = nil
+    end
   end
 end
 

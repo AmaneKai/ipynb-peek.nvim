@@ -399,6 +399,9 @@ class NotebookSession:
         self._live_due: dict[int, float] = {}
         self._clock = time.monotonic
         self._inspect_waiters: dict[str, tuple[threading.Event, list[str]]] = {}
+        # The kernel's unanswered input() request, as the prompts get it, and its execute id.
+        self._input_request: dict[str, Any] | None = None
+        self._input_parent: str | None = None
 
         self._emit_fn = emit_fn or self._default_emit
         self._stdout_lock = threading.Lock()
@@ -773,6 +776,7 @@ class NotebookSession:
             self._kc = self._km = None
             self._running_msgs.clear()
             self._pending_clear.clear()
+            self._close_input_request()
             # No idle event follows, so what Neovim has not seen yet goes out now.
             self._report_live_outputs(list(self._live_due))
             self._display_outputs.clear()
@@ -798,6 +802,7 @@ class NotebookSession:
             running = list(self._running_msgs.values())
             self._running_msgs.clear()
             self._pending_clear.clear()
+            self._close_input_request()
             # Running cells get their final report with the KernelDied error below.
             dying = {info["index"] for info in running}
             self._report_live_outputs([i for i in self._live_due if i not in dying])
@@ -894,17 +899,31 @@ class NotebookSession:
                     break
                 time.sleep(0.05)
                 continue
-            if msg.get("msg_type") == "input_request":
-                content = msg.get("content") or {}
-                self.broadcast_sse(
-                    "stdin",
-                    json.dumps(
-                        {
-                            "prompt": str(content.get("prompt", "")),
-                            "password": bool(content.get("password", False)),
-                        }
-                    ),
-                )
+            self._handle_stdin_msg(msg)
+
+    def _handle_stdin_msg(self, msg: dict[str, Any]) -> None:
+        if msg.get("msg_type") != "input_request":
+            return
+        content = msg.get("content") or {}
+        request = {
+            "request": str((msg.get("header") or {}).get("msg_id", "")),
+            "prompt": str(content.get("prompt", "")),
+            "password": bool(content.get("password", False)),
+        }
+        with self.lock:
+            self._input_request = request
+            self._input_parent = (msg.get("parent_header") or {}).get("msg_id")
+            self.emit({"type": "input_request", **request})
+            self.broadcast_sse("stdin", json.dumps(request))
+
+    def _close_input_request(self, parent: str | None = None) -> None:
+        """Drops the open input request (only `parent`'s, when given) and closes its prompts."""
+        request = self._input_request
+        if request is None or (parent is not None and parent != self._input_parent):
+            return
+        self._input_request = self._input_parent = None
+        self.emit({"type": "input_done", "request": request["request"]})
+        self.broadcast_sse("stdin", json.dumps({"request": request["request"], "done": True}))
 
     def _flush_pending_clear(self, idx: int) -> None:
         if idx in self._pending_clear:
@@ -964,6 +983,7 @@ class NotebookSession:
         cell["status"] = "idle"
         self._running_msgs.pop(parent_id, None)
         self._pending_clear.discard(idx)
+        self._close_input_request(parent_id)
         self._live_due.pop(idx, None)
         # A request aborted behind an error or interrupt goes busy and idle with nothing
         # between, and leaves the cell as it was.
@@ -1224,12 +1244,22 @@ class NotebookSession:
         return {"ok": True, "name": name}
 
     def cmd_input(self, msg: dict[str, Any]) -> dict[str, Any]:
+        """Answers the open input request once, from Neovim or the preview.
+
+        An answer naming another request or none, or coming after the first, is dropped.
+        """
+        value = msg.get("value")
         with self.lock:
             kc = self._kc
-        if kc is None:
-            return {"ok": False, "error": "kernel is not running"}
+            if kc is None:
+                return {"ok": False, "error": "kernel is not running"}
+            request = self._input_request
+            named = msg.get("request")
+            if request is None or (request["request"] and named != request["request"]):
+                return {"ok": False, "error": "no input request is open"}
+            self._close_input_request()
         try:
-            kc.input(str(msg.get("value", "")))
+            kc.input(value if isinstance(value, str) else "")
             return {"ok": True}
         except Exception as exc:
             return {"ok": False, "error": str(exc)}
@@ -1309,7 +1339,8 @@ class NotebookSession:
         if action == "interrupt":
             return self.cmd_interrupt({})
         if action == "stdin":
-            return self.cmd_input({"value": payload.get("value", "")})
+            answer = {"value": payload.get("value"), "request": payload.get("request")}
+            return self.cmd_input(answer)
         if self.line_sync and action in ("scroll", "click", "focus"):
             return self._preview_line(action, payload)
         if action != "jump":
@@ -1475,9 +1506,12 @@ def make_handler(session: NotebookSession):
                 self._write_sse("full", session.render_notebook_html())
                 with session.lock:
                     cursor = session.cursor if session.line_sync else None
+                    input_request = session._input_request
                 if cursor:
                     # a page opened or reconnected lands on the cursor line
                     self._write_sse("cursor", json.dumps(cursor))
+                if input_request:
+                    self._write_sse("stdin", json.dumps(input_request))
                 while not session.shutdown_event.is_set():
                     try:
                         item = q.get(timeout=15.0)

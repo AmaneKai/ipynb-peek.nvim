@@ -209,6 +209,8 @@ Images and HTML show as one-line placeholders. With `images = "inline"`, PNG ima
 
 With `start_on_run = true`, a run command starts the kernel when no session is running, without opening the preview. `:IpynbPeekOpen` opens it later.
 
+When a cell calls `input()` or `getpass`, Neovim asks for the answer, and so does the preview when it is open. The first answer goes to the kernel.
+
 ### Markdown cells in Neovim
 
 With `markdown = true`, markdown cells get markdown highlighting in the buffer. The `# ` at the start of each line is hidden, and normally shows again on the cursor line. The saved file does not change.
