@@ -788,11 +788,18 @@ end
 --- state or its mirror here) that a save would take its outputs from.
 local function match(bufnr, stored)
   local parsed, lines = cells.snapshot(bufnr)
-  local sources = {}
-  for i, cell in ipairs(parsed) do
-    sources[i] = cells.display_source_from_lines(lines, cell)
+  local ipynb = require("ipynb-peek.ipynb")
+  local saved, sources, lead = ipynb.saved_cells(lines, parsed)
+  local matched = ipynb.match_cells(stored, saved, sources)
+  if lead then
+    -- Text above the first marker saves as a cell of its own, with no block.
+    local shifted = {}
+    for i = 1, #parsed do
+      shifted[i] = matched[i + 1]
+    end
+    matched, sources = shifted, vim.list_slice(sources, 2)
   end
-  return parsed, lines, require("ipynb-peek.ipynb").match_cells(stored, parsed, sources), sources
+  return parsed, lines, matched, sources
 end
 
 --- End of the row the cell's code ends on, the row being typed included
@@ -1136,7 +1143,8 @@ function M.attach(bufnr, nb_state)
 end
 
 --- Called when a report gave the code cell at 1-based {pos} the outputs of
---- {nb_cell}, after ipynb.lua put the stored cells in the order of {parsed}.
+--- {nb_cell}, after ipynb.lua put the stored cells in the order of {parsed},
+--- the cells a save writes.
 --- The entries follow the same way.
 function M.update(bufnr, parsed, sources, pos, nb_cell)
   local state = buffers[bufnr]
