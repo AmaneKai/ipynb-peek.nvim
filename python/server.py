@@ -17,6 +17,7 @@ import sys
 import threading
 import time
 from typing import Any
+import unicodedata
 import urllib.parse
 
 _HERE = os.path.dirname(os.path.abspath(__file__))
@@ -27,6 +28,13 @@ import dag
 import render
 
 MAX_POST_BYTES = 1_048_576
+# Seconds a client may stall a read; the event stream writes a heartbeat well within it.
+HTTP_TIMEOUT = 30
+# How far past the known cells an execute may reach before the next sync catches up.
+MAX_UNSYNCED_CELLS = 1000
+# Seconds an idle kernel gets to list its variables; the command loop waits on it.
+INSPECT_TIMEOUT = 10.0
+KERNEL_READY_TIMEOUT = 30
 # Seconds a cell's changed outputs wait before Neovim hears of them, so a fast
 # stream reaches the editor as a few events rather than one per chunk.
 LIVE_OUTPUTS_INTERVAL = 0.1
@@ -84,7 +92,7 @@ def _safe_int(val: Any, default: int | None = None) -> int | None:
         return default
     try:
         return int(val)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return default
 
 
@@ -111,6 +119,63 @@ def _outputs_size(outputs: list[dict[str, Any]]) -> int:
         if isinstance(data, dict):
             size += sum(len(v) for v in data.values() if isinstance(v, str))
     return size
+
+
+def _settle_line(line: str, partial: bool) -> str:
+    """What a terminal shows for one line of stream text."""
+    if "\x1b" in line:
+        # Escape codes take no columns, so keep whole frames rather than splice them.
+        parts = line.split("\r")
+        last = next((p for p in reversed(parts[:-1]) if p), "")
+        if partial and len(parts) > 1:
+            return last + "\r" + parts[-1]
+        return parts[-1] or last
+    # One entry per terminal cell; "" is the right half of a wide character.
+    screen: list[str] = []
+    col = 0
+    for ch in line:
+        if ch == "\r":
+            col = 0
+        elif ch == "\b":
+            col = max(0, col - 1)
+        elif col and unicodedata.category(ch) in ("Mn", "Me"):
+            start = col - 1
+            while start and screen[start] == "":
+                start -= 1
+            screen[start] += ch
+        else:
+            width = 2 if unicodedata.east_asian_width(ch) in ("W", "F") else 1
+            # A wide character written over in part goes, as in a terminal.
+            for cell in range(col, min(col + width, len(screen))):
+                start = cell
+                while start and screen[start] == "":
+                    start -= 1
+                end = start + 1
+                while end < len(screen) and screen[end] == "":
+                    end += 1
+                screen[start:end] = [" "] * (end - start)
+            screen[col:col + width] = [ch] + [""] * (width - 1)
+            col += width
+    shown = "".join(screen)
+    if partial and col < len(screen):
+        if screen[col] == "":
+            # The cursor sits inside a wide character; the next chunk replays the raw line.
+            return line
+        # Writing the start again puts the cursor back for the next chunk.
+        return shown + "\r" + "".join(screen[:col])
+    return shown
+
+
+def _append_stream(text: str, chunk: str) -> str:
+    """Append a stream chunk, dropping what \\r and \\b overwrote, as Jupyter stores it."""
+    start = text.rfind("\n") + 1
+    tail = text[start:] + chunk
+    if "\r" not in tail and "\b" not in tail:
+        return text + chunk
+    lines = tail.split("\n")
+    settled = [_settle_line(line, False) for line in lines[:-1]]
+    settled.append(_settle_line(lines[-1], True))
+    return text[:start] + "\n".join(settled)
 
 
 def _make_cell(
@@ -244,6 +309,49 @@ def sanitize_filename(name: str) -> str:
     return cleaned or "notebook"
 
 
+class _EventMailbox:
+    """A preview client's unsent events, keeping only the latest render of each cell.
+
+    A client that stops reading then holds about one render of the notebook, and
+    still ends up with the final state when it reads again.
+    """
+
+    _LATEST_ONLY = ("full", "cursor")
+
+    def __init__(self) -> None:
+        self._pending: dict[Any, tuple[str, str] | None] = {}
+        self._cond = threading.Condition()
+
+    def put(self, event: str, data: str, key: Any = None) -> None:
+        with self._cond:
+            if event == "full":
+                # A full render holds every cell.
+                self._pending = {
+                    k: v for k, v in self._pending.items()
+                    if not (isinstance(k, tuple) and k[0] == "cell")
+                }
+            if key is None:
+                key = event if event in self._LATEST_ONLY else object()
+            # A newer event of a kind goes after what is already waiting.
+            self._pending.pop(key, None)
+            self._pending[key] = (event, data)
+            self._cond.notify()
+
+    def close(self) -> None:
+        with self._cond:
+            self._pending[object()] = None
+            self._cond.notify()
+
+    def get(self, timeout: float) -> tuple[str, str] | None:
+        with self._cond:
+            if not self._cond.wait_for(lambda: self._pending, timeout):
+                raise queue.Empty
+            return self._pending.pop(next(iter(self._pending)))
+
+    def get_nowait(self) -> tuple[str, str] | None:
+        return self.get(0)
+
+
 class NotebookSession:
     """Thread-safe state for the single active notebook preview & kernel."""
 
@@ -271,7 +379,7 @@ class NotebookSession:
         self.stale_map: dict[int, dict[str, Any]] = {}
         self.exec_count_to_cell: dict[int, int] = {}
 
-        self._sse_clients: set[queue.Queue] = set()
+        self._sse_clients: set[_EventMailbox] = set()
         self._sse_lock = threading.Lock()
 
         self._km: Any = None
@@ -291,6 +399,9 @@ class NotebookSession:
         self._live_due: dict[int, float] = {}
         self._clock = time.monotonic
         self._inspect_waiters: dict[str, tuple[threading.Event, list[str]]] = {}
+        # The kernel's unanswered input() request, as the prompts get it, and its execute id.
+        self._input_request: dict[str, Any] | None = None
+        self._input_parent: str | None = None
 
         self._emit_fn = emit_fn or self._default_emit
         self._stdout_lock = threading.Lock()
@@ -307,24 +418,21 @@ class NotebookSession:
 
     # --- SSE pub/sub ---
 
-    def add_sse_client(self) -> queue.Queue:
-        q: queue.Queue = queue.Queue(maxsize=256)
+    def add_sse_client(self) -> _EventMailbox:
+        q = _EventMailbox()
         with self._sse_lock:
             self._sse_clients.add(q)
         return q
 
-    def remove_sse_client(self, q: queue.Queue) -> None:
+    def remove_sse_client(self, q: _EventMailbox) -> None:
         with self._sse_lock:
             self._sse_clients.discard(q)
 
-    def broadcast_sse(self, event: str, data: str) -> None:
+    def broadcast_sse(self, event: str, data: str, key: Any = None) -> None:
         with self._sse_lock:
             clients = list(self._sse_clients)
         for q in clients:
-            try:
-                q.put_nowait((event, data))
-            except queue.Full:
-                pass
+            q.put(event, data, key)
 
     def render_notebook_html(self) -> str:
         with self.lock:
@@ -379,7 +487,7 @@ class NotebookSession:
                 app_outputs=self._app_outputs(),
                 tokens=bool(self.theme_css),
             )
-        self.broadcast_sse("cell", json.dumps({"index": idx, "html": frag}))
+        self.broadcast_sse("cell", json.dumps({"index": idx, "html": frag}), ("cell", idx))
 
     def _recompute_dag(self) -> set[int]:
         old_stale = dict(self.stale_map)
@@ -628,10 +736,24 @@ class NotebookSession:
                 ) from exc
 
             km = KernelManager(kernel_name=kernel_name)
-            km.start_kernel(cwd=notebook_dir)
-            kc = km.client()
-            kc.start_channels()
-            kc.wait_for_ready(timeout=30)
+            kc = None
+            try:
+                km.start_kernel(cwd=notebook_dir)
+                kc = km.client()
+                kc.start_channels()
+                kc.wait_for_ready(timeout=KERNEL_READY_TIMEOUT)
+            except BaseException:
+                # SIGTERM arrives here as SystemExit too; nothing else can stop this kernel yet.
+                if kc is not None:
+                    try:
+                        kc.stop_channels()
+                    except Exception:
+                        pass
+                try:
+                    km.shutdown_kernel(now=True)
+                except Exception:
+                    pass
+                raise
 
             with self.lock:
                 self._km = km
@@ -654,6 +776,7 @@ class NotebookSession:
             self._kc = self._km = None
             self._running_msgs.clear()
             self._pending_clear.clear()
+            self._close_input_request()
             # No idle event follows, so what Neovim has not seen yet goes out now.
             self._report_live_outputs(list(self._live_due))
             self._display_outputs.clear()
@@ -679,6 +802,7 @@ class NotebookSession:
             running = list(self._running_msgs.values())
             self._running_msgs.clear()
             self._pending_clear.clear()
+            self._close_input_request()
             # Running cells get their final report with the KernelDied error below.
             dying = {info["index"] for info in running}
             self._report_live_outputs([i for i in self._live_due if i not in dying])
@@ -775,17 +899,31 @@ class NotebookSession:
                     break
                 time.sleep(0.05)
                 continue
-            if msg.get("msg_type") == "input_request":
-                content = msg.get("content") or {}
-                self.broadcast_sse(
-                    "stdin",
-                    json.dumps(
-                        {
-                            "prompt": str(content.get("prompt", "")),
-                            "password": bool(content.get("password", False)),
-                        }
-                    ),
-                )
+            self._handle_stdin_msg(msg)
+
+    def _handle_stdin_msg(self, msg: dict[str, Any]) -> None:
+        if msg.get("msg_type") != "input_request":
+            return
+        content = msg.get("content") or {}
+        request = {
+            "request": str((msg.get("header") or {}).get("msg_id", "")),
+            "prompt": str(content.get("prompt", "")),
+            "password": bool(content.get("password", False)),
+        }
+        with self.lock:
+            self._input_request = request
+            self._input_parent = (msg.get("parent_header") or {}).get("msg_id")
+            self.emit({"type": "input_request", **request})
+            self.broadcast_sse("stdin", json.dumps(request))
+
+    def _close_input_request(self, parent: str | None = None) -> None:
+        """Drops the open input request (only `parent`'s, when given) and closes its prompts."""
+        request = self._input_request
+        if request is None or (parent is not None and parent != self._input_parent):
+            return
+        self._input_request = self._input_parent = None
+        self.emit({"type": "input_done", "request": request["request"]})
+        self.broadcast_sse("stdin", json.dumps({"request": request["request"], "done": True}))
 
     def _flush_pending_clear(self, idx: int) -> None:
         if idx in self._pending_clear:
@@ -836,10 +974,6 @@ class NotebookSession:
             # Time the cell from when the kernel starts it, not from when it was queued.
             run_info["start_time"] = time.monotonic()
             cell["status"] = "busy"
-            cell["has_error"] = False
-            cell["outputs"] = []
-            cell["duration_ms"] = None
-            self._queue_live_outputs(idx)
             self.emit({"type": "cell_status", **self._cell_status_payload(idx)})
             self._broadcast_cell(idx)
             return
@@ -847,20 +981,27 @@ class NotebookSession:
             return
 
         cell["status"] = "idle"
-        cell["duration_ms"] = int((time.monotonic() - run_info["start_time"]) * 1000)
         self._running_msgs.pop(parent_id, None)
         self._pending_clear.discard(idx)
+        self._close_input_request(parent_id)
         self._live_due.pop(idx, None)
-        ec = cell.get("execution_count")
-        if ec is not None:
-            self.exec_count_to_cell[int(ec)] = idx
-        self.exec_state[idx] = {
-            "executed_hash": run_info["code_hash"],
-            "execution_count": ec,
-            "has_error": bool(cell.get("has_error", False)),
-        }
+        # A request aborted behind an error or interrupt goes busy and idle with nothing
+        # between, and leaves the cell as it was.
+        aborted = not run_info.get("started")
+        if not aborted:
+            cell["duration_ms"] = int((time.monotonic() - run_info["start_time"]) * 1000)
+            ec = cell.get("execution_count")
+            if ec is not None:
+                self.exec_count_to_cell[int(ec)] = idx
+            self.exec_state[idx] = {
+                "executed_hash": run_info["code_hash"],
+                "execution_count": ec,
+                "has_error": bool(cell.get("has_error", False)),
+            }
         changed_stale = self._recompute_dag()
         status_payload = self._cell_status_payload(idx)
+        if aborted:
+            status_payload["aborted"] = True
         # Display handles it updated in other cells are done changing as well.
         running = {info["index"] for info in self._running_msgs.values()}
         self._report_live_outputs([i for i in self._live_due if i not in running])
@@ -881,9 +1022,9 @@ class NotebookSession:
             and outputs[-1].get("name") == name
         )
         if same_stream:
-            outputs[-1]["text"] += text
+            outputs[-1]["text"] = _append_stream(outputs[-1]["text"], text)
         else:
-            outputs.append({"output_type": "stream", "name": name, "text": text})
+            outputs.append({"output_type": "stream", "name": name, "text": _append_stream("", text)})
         self._queue_live_outputs(idx)
         self._broadcast_cell(idx)
 
@@ -991,6 +1132,15 @@ class NotebookSession:
             idx = run_info["index"]
             if not (0 <= idx < len(self.cells)):
                 return
+            if msg_type in ("execute_input", "clear_output", "stream", "execute_result",
+                            "display_data", "error") and not run_info.get("started"):
+                # The kernel took the request: last run's outputs make way for this one's.
+                run_info["started"] = True
+                cell = self.cells[idx]
+                cell["has_error"] = False
+                cell["outputs"] = []
+                cell["duration_ms"] = None
+                self._queue_live_outputs(idx)
             if msg_type == "status":
                 self._on_iopub_status(parent_id, run_info, content)
             elif msg_type == "execute_input":
@@ -1018,6 +1168,10 @@ class NotebookSession:
         idx = _safe_int(msg.get("index"))
         if idx is None or idx < 0:
             return {"ok": False, "error": "index must be a non-negative integer"}
+        with self.lock:
+            known = len(self.cells)
+        if idx > known + MAX_UNSYNCED_CELLS:
+            return {"ok": False, "error": f"cell index {idx} is out of range"}
         code = _normalize_src(msg.get("code", ""))
         try:
             self._ensure_kernel()
@@ -1029,8 +1183,6 @@ class NotebookSession:
                 self.cells.append(_make_cell(len(self.cells)))
             self.cells[idx]["source"] = code
             self.cells[idx]["status"] = "busy"
-            self.cells[idx]["has_error"] = False
-            self.cells[idx]["outputs"] = []
             msg_id = self._kc.execute(code, allow_stdin=True)
             self._running_msgs[msg_id] = {
                 "index": idx,
@@ -1092,12 +1244,22 @@ class NotebookSession:
         return {"ok": True, "name": name}
 
     def cmd_input(self, msg: dict[str, Any]) -> dict[str, Any]:
+        """Answers the open input request once, from Neovim or the preview.
+
+        An answer naming another request or none, or coming after the first, is dropped.
+        """
+        value = msg.get("value")
         with self.lock:
             kc = self._kc
-        if kc is None:
-            return {"ok": False, "error": "kernel is not running"}
+            if kc is None:
+                return {"ok": False, "error": "kernel is not running"}
+            request = self._input_request
+            named = msg.get("request")
+            if request is None or (request["request"] and named != request["request"]):
+                return {"ok": False, "error": "no input request is open"}
+            self._close_input_request()
         try:
-            kc.input(str(msg.get("value", "")))
+            kc.input(value if isinstance(value, str) else "")
             return {"ok": True}
         except Exception as exc:
             return {"ok": False, "error": str(exc)}
@@ -1108,6 +1270,12 @@ class NotebookSession:
         with self.lock:
             if self._km is None or not self._km.is_alive() or self._kc is None:
                 return {"ok": True, "variables": []}
+            # It would queue behind the cell, and every command behind it.
+            if self._running_msgs:
+                return {
+                    "ok": False,
+                    "error": "the kernel is busy running a cell; try again when it finishes",
+                }
             # Execute + register waiter atomically under self.lock so _iopub_loop
             # can never miss a fast reply; silent=True avoids bumping In[N].
             msg_id = self._kc.execute(
@@ -1115,16 +1283,18 @@ class NotebookSession:
             )
             self._inspect_waiters[msg_id] = (evt, chunks)
         try:
-            evt.wait(timeout=10.0)
+            answered = evt.wait(timeout=INSPECT_TIMEOUT)
         finally:
             with self.lock:
                 self._inspect_waiters.pop(msg_id, None)
+        if not answered:
+            return {"ok": False, "error": f"the kernel did not answer within {INSPECT_TIMEOUT:g} s"}
 
         output = "".join(chunks)
         marker = "__IPYNB_PEEK_VARS__"
         pos = output.rfind(marker)
         if pos == -1:
-            return {"ok": True, "variables": []}
+            return {"ok": False, "error": "the kernel did not report its variables"}
         try:
             rows = json.loads(output[pos + len(marker) :].splitlines()[0])
             return {"ok": True, "variables": rows}
@@ -1169,7 +1339,8 @@ class NotebookSession:
         if action == "interrupt":
             return self.cmd_interrupt({})
         if action == "stdin":
-            return self.cmd_input({"value": payload.get("value", "")})
+            answer = {"value": payload.get("value"), "request": payload.get("request")}
+            return self.cmd_input(answer)
         if self.line_sync and action in ("scroll", "click", "focus"):
             return self._preview_line(action, payload)
         if action != "jump":
@@ -1207,7 +1378,7 @@ class NotebookSession:
             "export": self.cmd_export,
             "print": self.cmd_print,
         }
-        fn = handlers.get(cmd)
+        fn = handlers.get(cmd) if isinstance(cmd, str) else None
         if fn is None:
             return {"ok": False, "error": f"unknown command: {cmd}"}
         try:
@@ -1220,16 +1391,14 @@ class NotebookSession:
         self.broadcast_sse("shutdown", "{}")
         with self._sse_lock:
             for q in list(self._sse_clients):
-                try:
-                    q.put_nowait(None)
-                except queue.Full:
-                    pass
+                q.close()
         self._stop_kernel()
 
 
 def make_handler(session: NotebookSession):
     class Handler(BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
+        timeout = HTTP_TIMEOUT
 
         def log_message(self, format: str, *args: Any) -> None:
             return
@@ -1337,9 +1506,12 @@ def make_handler(session: NotebookSession):
                 self._write_sse("full", session.render_notebook_html())
                 with session.lock:
                     cursor = session.cursor if session.line_sync else None
+                    input_request = session._input_request
                 if cursor:
                     # a page opened or reconnected lands on the cursor line
                     self._write_sse("cursor", json.dumps(cursor))
+                if input_request:
+                    self._write_sse("stdin", json.dumps(input_request))
                 while not session.shutdown_event.is_set():
                     try:
                         item = q.get(timeout=15.0)

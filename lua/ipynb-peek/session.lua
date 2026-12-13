@@ -86,9 +86,14 @@ function M.begin(bufnr)
     preview_on_ready = false,
     preview_open = false,
     startup_timer = nil,
-    --- run all / run slice chain: cell index -> waiter, and the generation that
-    --- a new chain or a cancel bumps
-    run = { waiters = {}, generation = 0 },
+    --- run all / run slice chain: queue entry of the running cell -> waiter, the
+    --- anchored queue, and the generation that a new chain or a cancel bumps
+    run = { waiters = {}, queue = {}, generation = 0 },
+    --- number of cells in the last render or sync sent, the syncs that changed
+    --- it whose cells_status has not come yet, and the reports held meanwhile
+    synced_cells = nil,
+    remaps = {},
+    held = {},
     --- key of the last cursor position sent to the preview
     last_cursor = nil,
     used = 0,
@@ -180,18 +185,9 @@ function M.owns(bufnr)
   return sess ~= nil and (sess.state == "starting" or sess.state == "active")
 end
 
---- The session whose state `bufnr` shows: its own, or the one running when
---- sessions are not per notebook.
-function M.shown(bufnr)
-  if M.per_notebook then
-    return M.get(bufnr)
-  end
-  return M.recent()
-end
-
---- The runtime `bufnr` shows, or an empty one when there is none.
+--- The runtime of `bufnr`'s session, or an empty one when it has none.
 function M.runtime_of(bufnr)
-  local sess = M.shown(bufnr)
+  local sess = M.get(bufnr)
   return sess and sess.runtime or EMPTY_RUNTIME
 end
 

@@ -181,3 +181,29 @@ describe("cells.line_in_cell / cells.line_row", function()
     assert.is_nil(cells.line_row(bufnr, 2, 0))
   end)
 end)
+
+describe("cells.attach", function()
+  -- the events o fires: one row added below the marker, then Insert mode on it
+  local function open_below(lines, row)
+    local bufnr = vim.api.nvim_create_buf(false, true)
+    vim.api.nvim_buf_set_lines(bufnr, 0, -1, false, lines)
+    vim.api.nvim_set_current_buf(bufnr)
+    vim.api.nvim_win_set_cursor(0, { row, 0 })
+    cells.attach(bufnr)
+    vim.api.nvim_buf_set_lines(bufnr, row, row, false, { "# " })
+    vim.api.nvim_win_set_cursor(0, { row + 1, 2 })
+    vim.api.nvim_exec_autocmds("InsertEnter", { buffer = bufnr })
+    local text = vim.api.nvim_buf_get_lines(bufnr, row, row + 1, false)[1]
+    vim.api.nvim_buf_delete(bufnr, { force = true })
+    return text
+  end
+
+  it("drops the comment leader on a row opened from a code cell marker", function()
+    assert.are.equal("", open_below({ "# %%", "x = 1" }, 1))
+  end)
+
+  it("keeps it under a markdown marker and under an ordinary comment", function()
+    assert.are.equal("# ", open_below({ "# %% [markdown]", "# Notes" }, 1))
+    assert.are.equal("# ", open_below({ "# %%", "# note", "x = 1" }, 2))
+  end)
+end)

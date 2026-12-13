@@ -268,6 +268,28 @@ describe("ipynb empty notebooks", function()
   end)
 end)
 
+describe("ipynb text above the first marker", function()
+  it("saves as a code cell of its own and keeps the others' outputs", function()
+    local path = vim.fn.tempname() .. ".ipynb"
+    local out = { output_type = "stream", name = "stdout", text = { "1\n" } }
+    local original = ipynb.encode_notebook({
+      cells = { { cell_type = "code", source = { "print(1)" }, outputs = { out }, execution_count = 1 } },
+    })
+    vim.fn.writefile(vim.split(original, "\n", { plain = true }), path, "b")
+    local bufnr = vim.api.nvim_create_buf(false, false)
+    vim.api.nvim_set_current_buf(bufnr)
+    ipynb.read_buffer(bufnr, path)
+    vim.api.nvim_buf_set_lines(bufnr, 0, 0, false, { "import os", "" })
+    ipynb.write_buffer(bufnr, path)
+    local saved = vim.json.decode(table.concat(vim.fn.readfile(path, "b"), "\n")).cells
+    assert.are.equal(2, #saved)
+    assert.are.same({ "import os" }, saved[1].source)
+    assert.are.same({ out }, saved[2].outputs)
+    vim.api.nvim_buf_delete(bufnr, { force = true })
+    os.remove(path)
+  end)
+end)
+
 describe("ipynb cell attachments", function()
   it("keeps them on an unchanged save", function()
     local png = { ["image/png"] = "iVBORw0KGgo=" }

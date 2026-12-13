@@ -111,10 +111,17 @@ end
 function M.jump_error(direction)
   local bufnr = vim.api.nvim_get_current_buf()
   local line = vim.api.nvim_win_get_cursor(0)[1]
-  local rt = session.runtime_of(bufnr)
-  local target = M.error_target(cells.parse(bufnr), line, direction, function(index)
-    return rt:has_error(index)
-  end)
+  local has_error
+  if session.get(bufnr) then
+    local rt = session.runtime_of(bufnr)
+    has_error = function(index)
+      return rt:has_error(index)
+    end
+  else
+    -- no kernel yet: the errors among the outputs the notebook shows
+    has_error = require("ipynb-peek.output").error_cells(bufnr)
+  end
+  local target = M.error_target(cells.parse(bufnr), line, direction, has_error)
   if target then
     vim.api.nvim_win_set_cursor(0, { target, 0 })
   else

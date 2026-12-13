@@ -604,14 +604,36 @@ local function build_nb_cell(cell, source, prev, used_ids)
   return entry
 end
 
-function M.from_lines(lines, prev_state)
-  prev_state = type(prev_state) == "table" and prev_state or {}
-  local parsed = cells.parse_lines(lines)
+--- A code cell for the text above the first marker, from its first non-blank
+--- row on; nil when those rows are blank.
+local function lead_cell(lines, parsed)
+  local stop = parsed[1] and parsed[1].start_line - 1 or #lines
+  for row = 1, stop do
+    if type(lines[row]) == "string" and lines[row]:find("%S") then
+      return { start_line = row - 1, end_line = stop, cell_type = "code", tags = {}, editable = true, deletable = true }
+    end
+  end
+end
 
+--- The cells the buffer `lines` (parsed as `parsed`) saves as, with their
+--- sources: a cell for text above the first marker comes first when there is
+--- any, and the third result is then true. Saves and output blocks both match
+--- these to the stored cells.
+function M.saved_cells(lines, parsed)
+  local lead = lead_cell(lines, parsed)
+  local list = lead and vim.list_extend({ lead }, parsed) or parsed
   local sources = {}
-  for i, cell in ipairs(parsed) do
+  for i, cell in ipairs(list) do
     sources[i] = cells.display_source_from_lines(lines, cell)
   end
+  return list, sources, lead ~= nil
+end
+
+--- The notebook the buffer `lines` save as. The second result is true when
+--- text above the first marker became the first cell.
+function M.from_lines(lines, prev_state)
+  prev_state = type(prev_state) == "table" and prev_state or {}
+  local parsed, sources, lead = M.saved_cells(lines, cells.parse_lines(lines))
 
   local matched = match_stored(prev_state, parsed, sources)
   local used_ids = {}
@@ -625,7 +647,7 @@ function M.from_lines(lines, prev_state)
     nbformat_minor = prev_state.nbformat_minor or 5,
     metadata = as_json_object(clone_dict(prev_state.metadata)),
     cells = nb_cells,
-  }
+  }, lead
 end
 
 local function is_json_array(t)
@@ -735,11 +757,11 @@ function M.update_cell_outputs(bufnr, index, execution_count, outputs)
     state = { nbformat = 4, nbformat_minor = 5, metadata = vim.empty_dict() }
   end
 
-  local sources = {}
-  for i, cell in ipairs(parsed) do
-    sources[i] = cells.display_source_from_lines(lines, cell)
+  local saved, sources, lead = M.saved_cells(lines, parsed)
+  if lead then
+    pos = pos + 1
   end
-  local aligned, detached, moved = M.align_cells(state, parsed, sources, blank_entry)
+  local aligned, detached, moved = M.align_cells(state, saved, sources, blank_entry)
   local entry = aligned[pos]
   local new_ec = execution_count ~= nil and execution_count or vim.NIL
   local new_outputs = normalize_outputs(outputs)
@@ -761,12 +783,16 @@ function M.update_cell_outputs(bufnr, index, execution_count, outputs)
   if changed and not vim.bo[bufnr].modified then
     vim.bo[bufnr].modified = true
   end
-  output.update(bufnr, parsed, sources, pos, entry)
+  output.update(bufnr, saved, sources, pos, entry)
 end
 
 function M.buffer_to_json(bufnr)
   local lines = vim.api.nvim_buf_get_lines(bufnr, 0, -1, false)
-  local nb = M.from_lines(lines, vim.b[bufnr].ipynb_state)
+  local nb, lead = M.from_lines(lines, vim.b[bufnr].ipynb_state)
+  -- the preview keeps the cells Neovim counts, so cell indices agree
+  if lead then
+    table.remove(nb.cells, 1)
+  end
   return M.encode_notebook(nb)
 end
 
@@ -866,6 +892,7 @@ function M.read_buffer(bufnr, path)
     vim.bo[bufnr].readonly = true
   end
   cells.invalidate(bufnr)
+  cells.attach(bufnr)
   output.attach(bufnr, state)
 end
 
@@ -887,7 +914,7 @@ function M.write_buffer(bufnr, path)
   end
   local lines = vim.api.nvim_buf_get_lines(bufnr, 0, -1, false)
   local state = vim.b[bufnr].ipynb_state
-  local nb = M.from_lines(lines, state)
+  local nb, lead = M.from_lines(lines, state)
   -- read_buffer shows a notebook without cells as one blank code cell; left blank, it saves as none.
   local cell = nb.cells[1]
   if
@@ -914,6 +941,10 @@ function M.write_buffer(bufnr, path)
   end
 
   local _, fresh_state = M.to_lines(nb)
+  -- The buffer has no marker above that text until it is read again.
+  if lead then
+    table.remove(fresh_state.cells, 1)
+  end
   vim.b[bufnr].ipynb_state = fresh_state
   output.resync(bufnr, fresh_state.cells)
   vim.bo[bufnr].modified = false
