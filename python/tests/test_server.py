@@ -416,6 +416,26 @@ class TestLiveOutputs(unittest.TestCase):
         self.assertEqual([e["outputs"][0]["text"] for e in running], ["0\n1\n", "0\n1\n2\n3\n"])
         self.assertEqual(self._reported()[-1]["outputs"][0]["text"], "0\n1\n2\n3\n")
 
+    def test_preview_renders_a_burst_once_and_ends_on_the_final_state(self):
+        sse = self.session.add_sse_client()
+        self.session._running_msgs["m1"] = {"index": 0, "code_hash": "h", "start_time": 0.0}
+        with mock.patch.object(
+            server.render, "render_cell_html", wraps=server.render.render_cell_html
+        ) as renders:
+            self._iopub("status", execution_state="busy")
+            for i in range(300):
+                self._iopub("display_data", data={"text/html": f"<p>{i}</p>"}, metadata={})
+            self.session._flush_preview()
+            self.now += server.LIVE_OUTPUTS_INTERVAL
+            self.session._flush_preview()
+            self._iopub("status", execution_state="idle")
+            self.session._flush_preview()
+        self.assertLessEqual(renders.call_count, 3)
+        self.assertEqual(self.session._preview_due, {})
+        event, data = sse.get_nowait()
+        self.assertEqual(event, "cell")
+        self.assertIn("<p>299</p>", json.loads(data)["html"])
+
 
 class TestInputRequest(unittest.TestCase):
     """input() reaches Neovim and the preview; the first answer goes to the kernel."""
