@@ -548,16 +548,22 @@ class NotebookSession:
             "has_error": bool(c.get("has_error", False)),
         }
 
-    def _emit_all_statuses(self) -> None:
+    def _emit_all_statuses(self, aborted: set[int] = frozenset()) -> None:
         with self.lock:
             items = [self._cell_status_payload(i) for i in range(len(self.cells))]
+        for item in items:
+            if item["index"] in aborted:
+                item["aborted"] = True
         self.emit({"type": "cells_status", "cells": items})
 
-    def _emit_kernel_status(self) -> None:
+    def _emit_kernel_status(self, starting: bool = False) -> None:
+        # Sent under the lock, so reports from two threads arrive in the order of the state.
         with self.lock:
             running = self._km is not None and self._km.is_alive()
-            name = self.kernel_name
-        self.emit({"type": "kernel", "name": name, "running": running})
+            event = {"type": "kernel", "name": self.kernel_name, "running": running}
+            if starting:
+                event["starting"] = True
+            self.emit(event)
 
     # --- Notebook commands ---
 
@@ -776,6 +782,7 @@ class NotebookSession:
                     "jupyter_client is not installed in this Python environment"
                 ) from exc
 
+            self._emit_kernel_status(starting=True)
             km = KernelManager(kernel_name=kernel_name)
             kc = None
             try:
@@ -794,27 +801,44 @@ class NotebookSession:
                     km.shutdown_kernel(now=True)
                 except Exception:
                     pass
+                self._emit_kernel_status()
                 raise
 
             with self.lock:
                 self._km = km
                 self._kc = kc
-                self._kernel_stop.clear()
+                # Each kernel's threads keep their own client and stop event, so a
+                # stopped kernel's loop never reads or reports on the next one.
+                stop = self._kernel_stop = threading.Event()
                 self._iopub_thread = threading.Thread(
-                    target=self._iopub_loop, name="ipynb-iopub", daemon=True
+                    target=self._iopub_loop, args=(kc, km, stop), name="ipynb-iopub", daemon=True
                 )
                 self._stdin_thread = threading.Thread(
-                    target=self._stdin_loop, name="ipynb-stdin", daemon=True
+                    target=self._stdin_loop, args=(kc, stop), name="ipynb-stdin", daemon=True
                 )
                 self._iopub_thread.start()
                 self._stdin_thread.start()
         self._emit_kernel_status()
 
-    def _stop_kernel(self) -> None:
-        self._kernel_stop.set()
+    def _stop_kernel(self) -> set[int]:
+        """Stops the kernel and returns the cells whose runs it cut or dropped."""
         with self.lock:
+            self._kernel_stop.set()
             kc, km = self._kc, self._km
             self._kc = self._km = None
+            stopped = set()
+            for info in self._running_msgs.values():
+                idx = info["index"]
+                if not (0 <= idx < len(self.cells)):
+                    continue
+                stopped.add(idx)
+                cell = self.cells[idx]
+                cell["status"] = "idle"
+                if info.get("started"):
+                    # The run did not finish: its count goes, its outputs so far stay.
+                    cell["execution_count"] = None
+                    cell["duration_ms"] = None
+                    self._live_due.setdefault(idx, 0.0)
             self._running_msgs.clear()
             self._pending_clear.clear()
             self._close_input_request()
@@ -836,10 +860,16 @@ class NotebookSession:
             except Exception:
                 pass
         self._emit_kernel_status()
+        return stopped
 
-    def _handle_kernel_death(self) -> None:
-        """Fail all in-flight executions if the kernel crashes/OOMs mid-run."""
+    def _handle_kernel_death(self, km_seen: Any = None) -> None:
+        """Fail all in-flight executions if the kernel crashes/OOMs mid-run.
+
+        `km_seen` is the kernel the reporting loop watched; another one is left alone.
+        """
         with self.lock:
+            if km_seen is not None and self._km is not km_seen:
+                return
             running = list(self._running_msgs.values())
             self._running_msgs.clear()
             self._pending_clear.clear()
@@ -908,40 +938,38 @@ class NotebookSession:
             self._broadcast_cell(idx)
         self._emit_kernel_status()
 
-    def _iopub_loop(self) -> None:
-        while not self._kernel_stop.is_set():
-            kc, km = self._kc, self._km
-            if kc is None:
-                break
+    def _iopub_loop(self, kc: Any, km: Any, stop: threading.Event) -> None:
+        while not stop.is_set():
             due_in = min(self._flush_live_outputs(), self._flush_preview())
             try:
                 msg = kc.get_iopub_msg(timeout=min(0.25, due_in))
             except queue.Empty:
-                if km is not None and not km.is_alive():
-                    self._handle_kernel_death()
+                if stop.is_set():
+                    break
+                if not km.is_alive():
+                    self._handle_kernel_death(km)
                     break
                 continue
             except Exception:
-                if self._kernel_stop.is_set():
+                if stop.is_set():
                     break
-                if km is not None and not km.is_alive():
-                    self._handle_kernel_death()
+                if not km.is_alive():
+                    self._handle_kernel_death(km)
                     break
                 time.sleep(0.05)
                 continue
+            if stop.is_set():
+                break
             self._handle_iopub_msg(msg)
 
-    def _stdin_loop(self) -> None:
-        while not self._kernel_stop.is_set():
-            kc = self._kc
-            if kc is None:
-                break
+    def _stdin_loop(self, kc: Any, stop: threading.Event) -> None:
+        while not stop.is_set():
             try:
                 msg = kc.get_stdin_msg(timeout=0.25)
             except queue.Empty:
                 continue
             except Exception:
-                if self._kernel_stop.is_set():
+                if stop.is_set():
                     break
                 time.sleep(0.05)
                 continue
@@ -1252,7 +1280,7 @@ class NotebookSession:
             return {"ok": False, "error": str(exc)}
 
     def cmd_restart(self, _msg: dict[str, Any]) -> dict[str, Any]:
-        self._stop_kernel()
+        stopped = self._stop_kernel()
         with self.lock:
             self.exec_state.clear()
             self.exec_count_to_cell.clear()
@@ -1262,10 +1290,18 @@ class NotebookSession:
                 cell["duration_ms"] = None
                 cell["has_error"] = False
             self._recompute_dag()
-        self._emit_all_statuses()
+        self._emit_all_statuses(aborted=stopped)
         self._emit_dag_status()
         self._broadcast_full()
-        return {"ok": True}
+        reply: dict[str, Any] = {"ok": True, "stopped": sorted(stopped)}
+        # As in Jupyter, a restart leaves a new kernel up and idle.
+        try:
+            self._ensure_kernel()
+            reply["started"] = True
+        except Exception as exc:
+            reply["started"] = False
+            reply["error"] = str(exc)
+        return reply
 
     def cmd_kernels(self, _msg: dict[str, Any]) -> dict[str, Any]:
         try:

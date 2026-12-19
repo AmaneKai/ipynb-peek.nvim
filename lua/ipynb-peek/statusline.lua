@@ -6,7 +6,7 @@ local M = {}
 local uv = vim.uv or vim.loop
 local redraw_timer = nil
 
---- Pure formatting. `state`: { active, name, running, busy_ms, stale_count }.
+--- Pure formatting. `state`: { active, name, running, starting, busy_ms, stale_count }.
 function M.format(state)
   if not state.active then
     return ""
@@ -19,6 +19,9 @@ function M.format(state)
   local stale_suffix = stale > 0 and string.format(", %d stale", stale) or ""
   if state.running then
     return string.format("○ %s (idle%s)", name, stale_suffix)
+  end
+  if state.starting then
+    return string.format("◌ %s (starting%s)", name, stale_suffix)
   end
   return string.format("◌ %s (not started%s)", name, stale_suffix)
 end
@@ -106,6 +109,7 @@ function M.kernel_status(bufnr)
     active = true,
     name = rt.kernel.name,
     running = rt.kernel.running,
+    starting = rt.kernel.starting,
     busy_ms = busy_ms,
     stale_count = rt:stale_count(),
   })

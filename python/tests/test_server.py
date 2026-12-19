@@ -437,6 +437,54 @@ class TestLiveOutputs(unittest.TestCase):
         self.assertIn("<p>299</p>", json.loads(data)["html"])
 
 
+class TestRestart(unittest.TestCase):
+    """A restart says which runs it cut and leaves a new kernel up."""
+
+    def setUp(self):
+        self.events: list[dict] = []
+        self.session = server.NotebookSession(emit_fn=lambda e: self.events.append(copy.deepcopy(e)))
+        self.session.cmd_render(
+            {"cells": [{"cell_type": "code", "source": "a"}, {"cell_type": "code", "source": "b"}]}
+        )
+
+    def tearDown(self):
+        self.session.close()
+
+    def test_cut_and_queued_runs_are_not_completed_and_a_kernel_starts(self):
+        self.session._running_msgs["m1"] = {"index": 0, "code_hash": "h", "start_time": 0.0}
+        self.session._running_msgs["m2"] = {"index": 1, "code_hash": "h", "start_time": 0.0}
+        for msg_type, content in (
+            ("status", {"execution_state": "busy"}),
+            ("execute_input", {"execution_count": 1}),
+            ("stream", {"name": "stdout", "text": "slow 1\n"}),
+        ):
+            self.session._handle_iopub_msg(
+                {"parent_header": {"msg_id": "m1"}, "msg_type": msg_type, "content": content}
+            )
+        with mock.patch.object(self.session, "_ensure_kernel") as ensure:
+            reply = self.session.cmd_restart({})
+        ensure.assert_called_once_with()
+        self.assertEqual(reply, {"ok": True, "stopped": [0, 1], "started": True})
+        cut = [e for e in self.events if e.get("type") == "cell_outputs"][-1]
+        self.assertEqual((cut["index"], cut["execution_count"]), (0, None))
+        self.assertEqual(cut["outputs"][0]["text"], "slow 1\n")
+        statuses = [e for e in self.events if e.get("type") == "cells_status"][-1]["cells"]
+        self.assertEqual([s.get("aborted") for s in statuses], [True, True])
+
+    def test_says_when_the_new_kernel_does_not_start(self):
+        with mock.patch.object(self.session, "_ensure_kernel", side_effect=RuntimeError("no kernel")):
+            reply = self.session.cmd_restart({})
+        self.assertEqual(reply, {"ok": True, "stopped": [], "started": False, "error": "no kernel"})
+
+    def test_a_stopped_kernels_loop_leaves_the_next_kernel_alone(self):
+        old_km, new_km = mock.Mock(), mock.Mock()
+        self.session._km, self.session._kc = new_km, mock.Mock()
+        self.session._handle_kernel_death(old_km)
+        self.assertIs(self.session._km, new_km)
+        new_km.shutdown_kernel.assert_not_called()
+        self.session._km = self.session._kc = None
+
+
 class TestInputRequest(unittest.TestCase):
     """input() reaches Neovim and the preview; the first answer goes to the kernel."""
 

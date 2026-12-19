@@ -67,7 +67,7 @@ Neovim starts one Python process, the server. The server sends HTML to your brow
 | `:IpynbPeekOutline` | | List headings and code cells |
 | `:IpynbPeekVariables` | | List kernel variables |
 | **Kernel** | | |
-| `:IpynbPeekRestartKernel` | `<leader>jK` | Restart the kernel |
+| `:IpynbPeekRestartKernel` | `<leader>jK` | Restart the kernel. Cells it stops show as not completed |
 | `:IpynbPeekInterruptKernel` | `<leader>ji` | Stop the running code |
 | `:IpynbPeekSelectKernel` | | Choose another kernel |
 | **Move and export** | | |
@@ -233,7 +233,7 @@ require("lualine").setup({
 })
 ```
 
-The statusline shows text such as `● python3 (busy: 2.1s)` or `○ python3 (idle, 2 stale)`.
+The statusline shows text such as `● python3 (busy: 2.1s)`, `○ python3 (idle, 2 stale)` or `◌ python3 (starting)`.
 
 ## Limits of stale cell detection
 

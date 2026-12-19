@@ -119,5 +119,9 @@ describe("statusline.format", function()
       "◌ python3 (not started)",
       statusline.format({ active = true, name = "python3", running = false })
     )
+    assert.are.equal(
+      "◌ python3 (starting)",
+      statusline.format({ active = true, name = "python3", running = false, starting = true })
+    )
   end)
 end)

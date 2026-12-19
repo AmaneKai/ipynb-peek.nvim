@@ -228,6 +228,38 @@ class TestRealKernelE2E(unittest.TestCase):
         assert final is not None
         self.assertEqual(len(final["outputs"]), 3000)
 
+    def test_restart_mid_run_leaves_a_new_idle_kernel(self):
+        kernel_name = os.environ.get("IPYNB_PEEK_E2E_KERNEL", "python3")
+        empty = {"cell_type": "code", "source": "", "execution_count": None, "outputs": []}
+        nb = {
+            "nbformat": 4,
+            "nbformat_minor": 5,
+            "metadata": {"kernelspec": {"name": kernel_name}},
+            "cells": [dict(empty), dict(empty)],
+        }
+        self.assertTrue(self._send("render", notebook=json.dumps(nb))["ok"])
+        self.assertTrue(self._send("execute", index=0, code="import os\nprint(os.getpid())")["ok"])
+        _st, outputs = self._wait_cell_idle(0)
+        assert outputs is not None
+        old_pid = int(outputs["outputs"][0]["text"])
+
+        slow = "import time\nfor i in range(100):\n    print(i, flush=True)\n    time.sleep(0.1)"
+        self.assertTrue(self._send("execute", index=1, code=slow)["ok"])
+        time.sleep(1.0)
+        self.events.clear()
+        reply = self._send("restart")
+        self.assertEqual((reply["ok"], reply["started"], reply["stopped"]), (True, True, [1]))
+        kernel = [e for e in self.events if e.get("type") == "kernel"]
+        self.assertTrue(any(e.get("starting") for e in kernel))
+        self.assertTrue(kernel[-1]["running"])
+        self.assertFalse(_alive(old_pid))
+
+        self.assertTrue(self._send("execute", index=0, code="import os\nprint(os.getpid())")["ok"])
+        status, outputs = self._wait_cell_idle(0)
+        assert outputs is not None
+        self.assertNotEqual(int(outputs["outputs"][0]["text"]), old_pid)
+        self.assertEqual(status["execution_count"], 1)
+
     def test_kernel_death_stops_its_children_and_removes_its_connection_file(self):
         kernel_name = os.environ.get("IPYNB_PEEK_E2E_KERNEL", "python3")
         empty = {"cell_type": "code", "source": "", "execution_count": None, "outputs": []}
