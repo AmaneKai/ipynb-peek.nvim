@@ -35,6 +35,8 @@ MAX_UNSYNCED_CELLS = 1000
 # Seconds an idle kernel gets to list its variables; the command loop waits on it.
 INSPECT_TIMEOUT = 10.0
 KERNEL_READY_TIMEOUT = 30
+# Seconds a finished cell waits for the kernel's execute_reply, which says whether it ran.
+EXECUTE_REPLY_WAIT = 0.5
 # Seconds a cell's changed outputs wait before Neovim hears of them, so a fast
 # stream reaches the editor as a few events rather than one per chunk.
 LIVE_OUTPUTS_INTERVAL = 0.1
@@ -960,7 +962,41 @@ class NotebookSession:
                 continue
             if stop.is_set():
                 break
+            self._await_execute_reply(kc, msg)
             self._handle_iopub_msg(msg)
+
+    def _await_execute_reply(self, kc: Any, msg: dict[str, Any]) -> None:
+        """Reads shell replies, for a short while, until the run this idle status ends has its own.
+
+        Only here is the shell socket read, under self.lock, as every execute sends on it.
+        """
+        content = msg.get("content") or {}
+        if msg.get("msg_type") != "status" or content.get("execution_state") != "idle":
+            return
+        parent_id = (msg.get("parent_header") or {}).get("msg_id")
+        deadline = time.monotonic() + EXECUTE_REPLY_WAIT
+        while True:
+            with self.lock:
+                run_info = self._running_msgs.get(parent_id)
+                if run_info is None or self._kc is not kc:
+                    return
+                while True:
+                    try:
+                        reply = kc.get_shell_msg(timeout=0)
+                    except queue.Empty:
+                        break
+                    except Exception:
+                        return
+                    if reply.get("msg_type") == "execute_reply":
+                        answered = (reply.get("parent_header") or {}).get("msg_id")
+                        info = self._running_msgs.get(answered)
+                        if info is not None:
+                            info["reply"] = reply.get("content") or {}
+                if "reply" in run_info:
+                    return
+            if time.monotonic() >= deadline:
+                return
+            time.sleep(0.01)
 
     def _stdin_loop(self, kc: Any, stop: threading.Event) -> None:
         while not stop.is_set():
@@ -1059,9 +1095,33 @@ class NotebookSession:
         self._pending_clear.discard(idx)
         self._close_input_request(parent_id)
         self._live_due.pop(idx, None)
-        # A request aborted behind an error or interrupt goes busy and idle with nothing
-        # between, and leaves the cell as it was.
-        aborted = not run_info.get("started")
+        started = run_info.get("started")
+        reply = run_info.get("reply") or {}
+        status = reply.get("status")
+        if status in ("ok", "error"):
+            aborted = False
+            if not started:
+                # A kernel that publishes no execute_input ran a silent cell all the same.
+                cell["outputs"] = []
+                cell["has_error"] = False
+            ec = _safe_int(reply.get("execution_count"))
+            if ec is not None or not started:
+                cell["execution_count"] = ec
+            if status == "error":
+                cell["has_error"] = True
+        elif status == "aborted":
+            aborted = True
+        else:
+            # Without a reply: a request aborted behind an error or interrupt goes busy and
+            # idle with nothing between, and an interrupt outside the cell's code (as while
+            # the kernel takes the request) ends it with no error: the code did not run.
+            aborted = not started or bool(run_info.get("interrupted") and not cell.get("has_error"))
+        if aborted and started:
+            # The cell gave up its outputs for this run; no count of its own either.
+            ec = cell.get("execution_count")
+            cell["execution_count"] = None
+            if ec is not None and self.exec_count_to_cell.get(int(ec)) == idx:
+                del self.exec_count_to_cell[int(ec)]
         if not aborted:
             cell["duration_ms"] = int((time.monotonic() - run_info["start_time"]) * 1000)
             ec = cell.get("execution_count")
@@ -1271,6 +1331,8 @@ class NotebookSession:
     def cmd_interrupt(self, _msg: dict[str, Any]) -> dict[str, Any]:
         with self.lock:
             km = self._km
+            for info in self._running_msgs.values():
+                info["interrupted"] = True
         if km is None or not km.is_alive():
             return {"ok": False, "error": "kernel is not running"}
         try:

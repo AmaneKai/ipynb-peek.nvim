@@ -260,6 +260,50 @@ class TestRealKernelE2E(unittest.TestCase):
         self.assertNotEqual(int(outputs["outputs"][0]["text"]), old_pid)
         self.assertEqual(status["execution_count"], 1)
 
+    def test_interrupt_aborts_the_cells_queued_behind_the_running_one(self):
+        kernel_name = os.environ.get("IPYNB_PEEK_E2E_KERNEL", "python3")
+        old = [{"output_type": "stream", "name": "stdout", "text": "old\n"}]
+        nb = {
+            "nbformat": 4,
+            "nbformat_minor": 5,
+            "metadata": {"kernelspec": {"name": kernel_name}},
+            "cells": [
+                {"cell_type": "code", "source": "", "execution_count": None, "outputs": []},
+                {"cell_type": "code", "source": "print(1)", "execution_count": 5, "outputs": old},
+            ],
+        }
+        self.assertTrue(self._send("render", notebook=json.dumps(nb))["ok"])
+        self.assertTrue(self._send("execute", index=0, code="import time\ntime.sleep(3)")["ok"])
+        self.assertTrue(self._send("execute", index=1, code="print(1)")["ok"])
+        time.sleep(0.8)
+        self.assertTrue(self._send("interrupt")["ok"])
+        failed, _ = self._wait_cell_idle(0)
+        self.assertTrue(failed["has_error"])
+        aborted, outputs = self._wait_cell_idle(1)
+        self.assertTrue(aborted.get("aborted"))
+        self.assertEqual(aborted["execution_count"], 5)
+        assert outputs is not None
+        self.assertEqual(outputs["outputs"], old)
+
+    def test_cell_that_catches_the_interrupt_reads_as_run(self):
+        kernel_name = os.environ.get("IPYNB_PEEK_E2E_KERNEL", "python3")
+        code = "import time\ntry:\n    time.sleep(5)\nexcept KeyboardInterrupt:\n    print('caught')"
+        nb = {
+            "nbformat": 4,
+            "nbformat_minor": 5,
+            "metadata": {"kernelspec": {"name": kernel_name}},
+            "cells": [{"cell_type": "code", "source": code, "execution_count": None, "outputs": []}],
+        }
+        self.assertTrue(self._send("render", notebook=json.dumps(nb))["ok"])
+        self.assertTrue(self._send("execute", index=0, code=code)["ok"])
+        time.sleep(0.8)
+        self.assertTrue(self._send("interrupt")["ok"])
+        done, outputs = self._wait_cell_idle(0)
+        self.assertNotIn("aborted", done)
+        self.assertEqual((done["execution_count"], done["has_error"]), (1, False))
+        assert outputs is not None
+        self.assertEqual(outputs["outputs"][0]["text"], "caught\n")
+
     def test_kernel_death_stops_its_children_and_removes_its_connection_file(self):
         kernel_name = os.environ.get("IPYNB_PEEK_E2E_KERNEL", "python3")
         empty = {"cell_type": "code", "source": "", "execution_count": None, "outputs": []}
