@@ -35,6 +35,9 @@ function M.icon_for(status_info, stale_info)
   if status_info.status == "busy" then
     return { sign_text = "●", hl_group = "DiagnosticWarn" }
   end
+  if status_info.aborted then
+    return { sign_text = "!", hl_group = "DiagnosticWarn" }
+  end
   if status_info.has_error then
     return { sign_text = "✗", hl_group = "DiagnosticError" }
   end
@@ -53,6 +56,9 @@ function M.virt_text_for(status_info, stale_info)
   status_info = status_info or {}
   if status_info.status == "busy" then
     return ""
+  end
+  if status_info.aborted then
+    return "  not completed"
   end
   local text = ""
   if has_execution_count(status_info) then

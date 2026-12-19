@@ -1080,11 +1080,23 @@ function M.restart_kernel()
   end
   cancel_run_all(sess, "kernel was restarted")
   sess.client:request("restart", nil, function(decoded)
-    if decoded.ok then
-      vim.notify("[ipynb-peek] kernel restarted", vim.log.levels.INFO)
-    else
+    if not decoded.ok then
       vim.notify("[ipynb-peek] restart error: " .. tostring(decoded.error), vim.log.levels.ERROR)
+      return
     end
+    local message = "kernel restarted"
+    if decoded.started == false then
+      message = "kernel stopped; it starts on the next run (" .. tostring(decoded.error) .. ")"
+    end
+    local cut = {}
+    for _, index in ipairs(type(decoded.stopped) == "table" and decoded.stopped or {}) do
+      table.insert(cut, tostring(index + 1))
+    end
+    if #cut > 0 then
+      message = message .. "; cell " .. table.concat(cut, ", ") .. " did not complete"
+    end
+    local quiet = decoded.started ~= false and #cut == 0
+    vim.notify("[ipynb-peek] " .. message, quiet and vim.log.levels.INFO or vim.log.levels.WARN)
   end)
 end
 

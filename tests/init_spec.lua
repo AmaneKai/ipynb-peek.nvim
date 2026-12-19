@@ -424,6 +424,29 @@ describe("M.open / M.close regressions", function()
     assert.is_truthy(warned[1]:find("did not run cell 1", 1, true))
   end)
 
+  it("says what a restart did to the kernel and to running cells", function()
+    make_buffer({ "# %%", "1", "# %%", "2" }, vim.fn.tempname() .. ".ipynb")
+    M.start()
+    last_start_opts.on_ready()
+    requests = {}
+    local notifications = {}
+    local orig_notify = vim.notify
+    vim.notify = function(msg)
+      table.insert(notifications, msg)
+    end
+    M.restart_kernel()
+    requests[1].cb({ ok = true, started = true, stopped = {} })
+    M.restart_kernel()
+    requests[2].cb({ ok = true, started = false, error = "no kernel", stopped = { 1 } })
+    vim.notify = orig_notify
+    assert.are.equal("restart", requests[1].cmd)
+    assert.are.equal("[ipynb-peek] kernel restarted", notifications[1])
+    assert.are.equal(
+      "[ipynb-peek] kernel stopped; it starts on the next run (no kernel); cell 2 did not complete",
+      notifications[2]
+    )
+  end)
+
   it("rejects a second notebook while one preview is open", function()
     local first = make_buffer({ "# %%", "1" }, vim.fn.tempname() .. ".ipynb")
     M.open()

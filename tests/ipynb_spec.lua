@@ -242,6 +242,25 @@ describe("ipynb save keeps the file it replaces", function()
     assert.are.equal("link", vim.fn.getftype(link))
     assert.is_truthy(table.concat(vim.fn.readfile(target), "\n"):find("edited = 1", 1, true))
   end)
+
+  it("writes a file in a directory it cannot add files to", function()
+    local path = dir .. "/real/locked.ipynb"
+    vim.fn.writefile({}, path)
+    vim.fn.setfperm(dir .. "/real", "r-xr-xr-x")
+    edit_and_save(path)
+    vim.fn.setfperm(dir .. "/real", "rwxr-xr-x")
+    assert.is_truthy(table.concat(vim.fn.readfile(path), "\n"):find("edited = 1", 1, true))
+    assert.is_false(vim.bo[bufnr].modified)
+  end)
+
+  it("keeps the file's hard links", function()
+    local path, other = dir .. "/a.ipynb", dir .. "/b.ipynb"
+    vim.fn.writefile({}, path)
+    assert.is_truthy(vim.uv.fs_link(path, other))
+    edit_and_save(path)
+    assert.are.equal(2, vim.uv.fs_stat(path).nlink)
+    assert.is_truthy(table.concat(vim.fn.readfile(other), "\n"):find("edited = 1", 1, true))
+  end)
 end)
 
 describe("ipynb notebooks older than nbformat 4.5", function()
