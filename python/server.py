@@ -35,12 +35,17 @@ MAX_UNSYNCED_CELLS = 1000
 # Seconds an idle kernel gets to list its variables; the command loop waits on it.
 INSPECT_TIMEOUT = 10.0
 KERNEL_READY_TIMEOUT = 30
+# Seconds a finished cell waits for the kernel's execute_reply, which says whether it ran.
+EXECUTE_REPLY_WAIT = 0.5
 # Seconds a cell's changed outputs wait before Neovim hears of them, so a fast
 # stream reaches the editor as a few events rather than one per chunk.
 LIVE_OUTPUTS_INTERVAL = 0.1
 # Every report carries all of a cell's outputs, so one that holds a lot is reported
 # less often, keeping each cell to about this many characters a second.
 LIVE_OUTPUTS_CHARS_PER_SECOND = 2_000_000
+# A running cell's preview waits this many times its last render between renders,
+# so a cell with many outputs keeps rendering to a small share of the time.
+PREVIEW_RENDER_SPACING = 4
 _SAFE_FILENAME_RE = re.compile(r"[^A-Za-z0-9._-]")
 
 INSPECT_VARS_CODE = r"""
@@ -397,6 +402,11 @@ class NotebookSession:
         self._live_seq = 0
         # Cells whose outputs Neovim has not seen yet, with when to report them.
         self._live_due: dict[int, float] = {}
+        # Cells whose preview is out of date, with when to render them, and what the
+        # last render took. Renders run outside self.lock; this lock keeps their order.
+        self._preview_due: dict[int, float] = {}
+        self._preview_cost: dict[int, float] = {}
+        self._render_lock = threading.Lock()
         self._clock = time.monotonic
         self._inspect_waiters: dict[str, tuple[threading.Event, list[str]]] = {}
         # The kernel's unanswered input() request, as the prompts get it, and its execute id.
@@ -472,22 +482,51 @@ class NotebookSession:
                 theme=self.theme_css,
             )
 
+    def _broadcast_full(self) -> None:
+        with self._render_lock:
+            self.broadcast_sse("full", self.render_notebook_html())
+
     def _broadcast_cell(self, idx: int) -> None:
+        """Render one cell for the preview; never called with self.lock held."""
+        with self._render_lock:
+            with self.lock:
+                if not (0 <= idx < len(self.cells)):
+                    return
+                cell = {**self.cells[idx], "index": idx}
+                cell["outputs"] = list(cell["outputs"])
+                stale = self.stale_map.get(idx)
+                options = {
+                    "token": self.token,
+                    "active": self.active_index == idx,
+                    "raw_html": self.preview_html,
+                    "line_sync": self.line_sync,
+                    "own_port": self.port,
+                    "app_outputs": self._app_outputs(),
+                    "tokens": bool(self.theme_css),
+                }
+            started = time.monotonic()
+            frag = render.render_cell_html(cell, stale, **options)
+            self._preview_cost[idx] = time.monotonic() - started
+            self.broadcast_sse("cell", json.dumps({"index": idx, "html": frag}), ("cell", idx))
+
+    def _queue_preview(self, idx: int, now: bool = False) -> None:
+        if now:
+            self._preview_due[idx] = -math.inf
+        elif idx not in self._preview_due:
+            spacing = PREVIEW_RENDER_SPACING * self._preview_cost.get(idx, 0.0)
+            self._preview_due[idx] = self._clock() + max(LIVE_OUTPUTS_INTERVAL, spacing)
+
+    def _flush_preview(self) -> float:
+        """Render cells that are due and return the seconds until the next one is."""
         with self.lock:
-            if not (0 <= idx < len(self.cells)):
-                return
-            frag = render.render_cell_html(
-                {**self.cells[idx], "index": idx},
-                self.stale_map.get(idx),
-                token=self.token,
-                active=(self.active_index == idx),
-                raw_html=self.preview_html,
-                line_sync=self.line_sync,
-                own_port=self.port,
-                app_outputs=self._app_outputs(),
-                tokens=bool(self.theme_css),
-            )
-        self.broadcast_sse("cell", json.dumps({"index": idx, "html": frag}), ("cell", idx))
+            now = self._clock()
+            due = [i for i, at in self._preview_due.items() if at <= now]
+            for idx in due:
+                del self._preview_due[idx]
+            wait = min(self._preview_due.values(), default=math.inf) - now
+        for idx in due:
+            self._broadcast_cell(idx)
+        return wait
 
     def _recompute_dag(self) -> set[int]:
         old_stale = dict(self.stale_map)
@@ -511,16 +550,22 @@ class NotebookSession:
             "has_error": bool(c.get("has_error", False)),
         }
 
-    def _emit_all_statuses(self) -> None:
+    def _emit_all_statuses(self, aborted: set[int] = frozenset()) -> None:
         with self.lock:
             items = [self._cell_status_payload(i) for i in range(len(self.cells))]
+        for item in items:
+            if item["index"] in aborted:
+                item["aborted"] = True
         self.emit({"type": "cells_status", "cells": items})
 
-    def _emit_kernel_status(self) -> None:
+    def _emit_kernel_status(self, starting: bool = False) -> None:
+        # Sent under the lock, so reports from two threads arrive in the order of the state.
         with self.lock:
             running = self._km is not None and self._km.is_alive()
-            name = self.kernel_name
-        self.emit({"type": "kernel", "name": name, "running": running})
+            event = {"type": "kernel", "name": self.kernel_name, "running": running}
+            if starting:
+                event["starting"] = True
+            self.emit(event)
 
     # --- Notebook commands ---
 
@@ -557,6 +602,7 @@ class NotebookSession:
         self.exec_state = new_exec
         self._live_outputs = {}
         self._live_due.clear()
+        self._preview_due.clear()
         self._recompute_dag()
 
     def cmd_render(self, msg: dict[str, Any]) -> dict[str, Any]:
@@ -590,7 +636,7 @@ class NotebookSession:
         self._emit_kernel_status()
         self._emit_all_statuses()
         self._emit_dag_status()
-        self.broadcast_sse("full", self.render_notebook_html())
+        self._broadcast_full()
         return {"ok": True}
 
     def cmd_sync(self, msg: dict[str, Any]) -> dict[str, Any]:
@@ -618,7 +664,7 @@ class NotebookSession:
 
         self._emit_dag_status()
         self._emit_all_statuses()
-        self.broadcast_sse("full", self.render_notebook_html())
+        self._broadcast_full()
         return {"ok": True}
 
     def _remap_running_indices(self, old_to_new: dict[int, int]) -> None:
@@ -632,6 +678,9 @@ class NotebookSession:
         self._pending_clear = {old_to_new[i] for i in self._pending_clear if i in old_to_new}
         self._live_due = {
             old_to_new[i]: due for i, due in self._live_due.items() if i in old_to_new
+        }
+        self._preview_due = {
+            old_to_new[i]: due for i, due in self._preview_due.items() if i in old_to_new
         }
 
     def cmd_cursor(self, msg: dict[str, Any]) -> dict[str, Any]:
@@ -661,7 +710,7 @@ class NotebookSession:
     def cmd_theme(self, msg: dict[str, Any]) -> dict[str, Any]:
         with self.lock:
             self.theme_css = render.theme_css(msg)
-        self.broadcast_sse("full", self.render_notebook_html())
+        self._broadcast_full()
         return {"ok": True}
 
     def cmd_dag_query(self, msg: dict[str, Any]) -> dict[str, Any]:
@@ -735,6 +784,7 @@ class NotebookSession:
                     "jupyter_client is not installed in this Python environment"
                 ) from exc
 
+            self._emit_kernel_status(starting=True)
             km = KernelManager(kernel_name=kernel_name)
             kc = None
             try:
@@ -753,27 +803,44 @@ class NotebookSession:
                     km.shutdown_kernel(now=True)
                 except Exception:
                     pass
+                self._emit_kernel_status()
                 raise
 
             with self.lock:
                 self._km = km
                 self._kc = kc
-                self._kernel_stop.clear()
+                # Each kernel's threads keep their own client and stop event, so a
+                # stopped kernel's loop never reads or reports on the next one.
+                stop = self._kernel_stop = threading.Event()
                 self._iopub_thread = threading.Thread(
-                    target=self._iopub_loop, name="ipynb-iopub", daemon=True
+                    target=self._iopub_loop, args=(kc, km, stop), name="ipynb-iopub", daemon=True
                 )
                 self._stdin_thread = threading.Thread(
-                    target=self._stdin_loop, name="ipynb-stdin", daemon=True
+                    target=self._stdin_loop, args=(kc, stop), name="ipynb-stdin", daemon=True
                 )
                 self._iopub_thread.start()
                 self._stdin_thread.start()
         self._emit_kernel_status()
 
-    def _stop_kernel(self) -> None:
-        self._kernel_stop.set()
+    def _stop_kernel(self) -> set[int]:
+        """Stops the kernel and returns the cells whose runs it cut or dropped."""
         with self.lock:
+            self._kernel_stop.set()
             kc, km = self._kc, self._km
             self._kc = self._km = None
+            stopped = set()
+            for info in self._running_msgs.values():
+                idx = info["index"]
+                if not (0 <= idx < len(self.cells)):
+                    continue
+                stopped.add(idx)
+                cell = self.cells[idx]
+                cell["status"] = "idle"
+                if info.get("started"):
+                    # The run did not finish: its count goes, its outputs so far stay.
+                    cell["execution_count"] = None
+                    cell["duration_ms"] = None
+                    self._live_due.setdefault(idx, 0.0)
             self._running_msgs.clear()
             self._pending_clear.clear()
             self._close_input_request()
@@ -795,10 +862,16 @@ class NotebookSession:
             except Exception:
                 pass
         self._emit_kernel_status()
+        return stopped
 
-    def _handle_kernel_death(self) -> None:
-        """Fail all in-flight executions if the kernel crashes/OOMs mid-run."""
+    def _handle_kernel_death(self, km_seen: Any = None) -> None:
+        """Fail all in-flight executions if the kernel crashes/OOMs mid-run.
+
+        `km_seen` is the kernel the reporting loop watched; another one is left alone.
+        """
         with self.lock:
+            if km_seen is not None and self._km is not km_seen:
+                return
             running = list(self._running_msgs.values())
             self._running_msgs.clear()
             self._pending_clear.clear()
@@ -807,6 +880,9 @@ class NotebookSession:
             dying = {info["index"] for info in running}
             self._report_live_outputs([i for i in self._live_due if i not in dying])
             self._live_due.clear()
+            # The loop that renders these is ending.
+            pending = [i for i in self._preview_due if i not in dying]
+            self._preview_due.clear()
             self._display_outputs.clear()
             waiters = list(self._inspect_waiters.values())
             self._inspect_waiters.clear()
@@ -860,42 +936,76 @@ class NotebookSession:
             )
             self.emit({"type": "cell_status", **status_payload})
             self._broadcast_cell(idx)
+        for idx in pending:
+            self._broadcast_cell(idx)
         self._emit_kernel_status()
 
-    def _iopub_loop(self) -> None:
-        while not self._kernel_stop.is_set():
-            kc, km = self._kc, self._km
-            if kc is None:
-                break
-            due_in = self._flush_live_outputs()
+    def _iopub_loop(self, kc: Any, km: Any, stop: threading.Event) -> None:
+        while not stop.is_set():
+            due_in = min(self._flush_live_outputs(), self._flush_preview())
             try:
                 msg = kc.get_iopub_msg(timeout=min(0.25, due_in))
             except queue.Empty:
-                if km is not None and not km.is_alive():
-                    self._handle_kernel_death()
+                if stop.is_set():
+                    break
+                if not km.is_alive():
+                    self._handle_kernel_death(km)
                     break
                 continue
             except Exception:
-                if self._kernel_stop.is_set():
+                if stop.is_set():
                     break
-                if km is not None and not km.is_alive():
-                    self._handle_kernel_death()
+                if not km.is_alive():
+                    self._handle_kernel_death(km)
                     break
                 time.sleep(0.05)
                 continue
+            if stop.is_set():
+                break
+            self._await_execute_reply(kc, msg)
             self._handle_iopub_msg(msg)
 
-    def _stdin_loop(self) -> None:
-        while not self._kernel_stop.is_set():
-            kc = self._kc
-            if kc is None:
-                break
+    def _await_execute_reply(self, kc: Any, msg: dict[str, Any]) -> None:
+        """Reads shell replies, for a short while, until the run this idle status ends has its own.
+
+        Only here is the shell socket read, under self.lock, as every execute sends on it.
+        """
+        content = msg.get("content") or {}
+        if msg.get("msg_type") != "status" or content.get("execution_state") != "idle":
+            return
+        parent_id = (msg.get("parent_header") or {}).get("msg_id")
+        deadline = time.monotonic() + EXECUTE_REPLY_WAIT
+        while True:
+            with self.lock:
+                run_info = self._running_msgs.get(parent_id)
+                if run_info is None or self._kc is not kc:
+                    return
+                while True:
+                    try:
+                        reply = kc.get_shell_msg(timeout=0)
+                    except queue.Empty:
+                        break
+                    except Exception:
+                        return
+                    if reply.get("msg_type") == "execute_reply":
+                        answered = (reply.get("parent_header") or {}).get("msg_id")
+                        info = self._running_msgs.get(answered)
+                        if info is not None:
+                            info["reply"] = reply.get("content") or {}
+                if "reply" in run_info:
+                    return
+            if time.monotonic() >= deadline:
+                return
+            time.sleep(0.01)
+
+    def _stdin_loop(self, kc: Any, stop: threading.Event) -> None:
+        while not stop.is_set():
             try:
                 msg = kc.get_stdin_msg(timeout=0.25)
             except queue.Empty:
                 continue
             except Exception:
-                if self._kernel_stop.is_set():
+                if stop.is_set():
                     break
                 time.sleep(0.05)
                 continue
@@ -975,7 +1085,7 @@ class NotebookSession:
             run_info["start_time"] = time.monotonic()
             cell["status"] = "busy"
             self.emit({"type": "cell_status", **self._cell_status_payload(idx)})
-            self._broadcast_cell(idx)
+            self._queue_preview(idx, now=True)
             return
         if state != "idle":
             return
@@ -985,9 +1095,33 @@ class NotebookSession:
         self._pending_clear.discard(idx)
         self._close_input_request(parent_id)
         self._live_due.pop(idx, None)
-        # A request aborted behind an error or interrupt goes busy and idle with nothing
-        # between, and leaves the cell as it was.
-        aborted = not run_info.get("started")
+        started = run_info.get("started")
+        reply = run_info.get("reply") or {}
+        status = reply.get("status")
+        if status in ("ok", "error"):
+            aborted = False
+            if not started:
+                # A kernel that publishes no execute_input ran a silent cell all the same.
+                cell["outputs"] = []
+                cell["has_error"] = False
+            ec = _safe_int(reply.get("execution_count"))
+            if ec is not None or not started:
+                cell["execution_count"] = ec
+            if status == "error":
+                cell["has_error"] = True
+        elif status == "aborted":
+            aborted = True
+        else:
+            # Without a reply: a request aborted behind an error or interrupt goes busy and
+            # idle with nothing between, and an interrupt outside the cell's code (as while
+            # the kernel takes the request) ends it with no error: the code did not run.
+            aborted = not started or bool(run_info.get("interrupted") and not cell.get("has_error"))
+        if aborted and started:
+            # The cell gave up its outputs for this run; no count of its own either.
+            ec = cell.get("execution_count")
+            cell["execution_count"] = None
+            if ec is not None and self.exec_count_to_cell.get(int(ec)) == idx:
+                del self.exec_count_to_cell[int(ec)]
         if not aborted:
             cell["duration_ms"] = int((time.monotonic() - run_info["start_time"]) * 1000)
             ec = cell.get("execution_count")
@@ -1009,7 +1143,7 @@ class NotebookSession:
         self.emit({"type": "cell_status", **status_payload})
         self._emit_dag_status()
         for cidx in changed_stale | {idx}:
-            self._broadcast_cell(cidx)
+            self._queue_preview(cidx, now=True)
 
     def _on_iopub_stream(self, idx: int, content: dict[str, Any]) -> None:
         self._flush_pending_clear(idx)
@@ -1026,7 +1160,7 @@ class NotebookSession:
         else:
             outputs.append({"output_type": "stream", "name": name, "text": _append_stream("", text)})
         self._queue_live_outputs(idx)
-        self._broadcast_cell(idx)
+        self._queue_preview(idx)
 
     def _on_iopub_rich(self, idx: int, msg_type: str, content: dict[str, Any]) -> None:
         self._flush_pending_clear(idx)
@@ -1044,7 +1178,7 @@ class NotebookSession:
         if isinstance(display_id, str):
             self._track_display_output(display_id, entry)
         self._queue_live_outputs(idx)
-        self._broadcast_cell(idx)
+        self._queue_preview(idx)
 
     def _track_live_output(self, entry: dict[str, Any]) -> None:
         attached = {id(out) for cell in self.cells for out in cell["outputs"]}
@@ -1088,7 +1222,7 @@ class NotebookSession:
             elif idx != running_idx:
                 # The running cell reports its outputs once it goes idle.
                 self._emit_cell_outputs(idx)
-            self._broadcast_cell(idx)
+            self._queue_preview(idx)
 
     def _on_iopub_error(self, idx: int, content: dict[str, Any]) -> None:
         self._flush_pending_clear(idx)
@@ -1102,7 +1236,7 @@ class NotebookSession:
             }
         )
         self._queue_live_outputs(idx)
-        self._broadcast_cell(idx)
+        self._queue_preview(idx)
 
     def _handle_iopub_msg(self, msg: dict[str, Any]) -> None:
         parent_id = (msg.get("parent_header") or {}).get("msg_id")
@@ -1149,14 +1283,14 @@ class NotebookSession:
                     self.cells[idx]["execution_count"] = ec
                     self.exec_count_to_cell[ec] = idx
                     self._queue_live_outputs(idx)
-                self._broadcast_cell(idx)
+                self._queue_preview(idx, now=True)
             elif msg_type == "clear_output":
                 if content.get("wait"):
                     self._pending_clear.add(idx)
                 else:
                     self.cells[idx]["outputs"] = []
                     self._queue_live_outputs(idx)
-                    self._broadcast_cell(idx)
+                    self._queue_preview(idx)
             elif msg_type == "stream":
                 self._on_iopub_stream(idx, content)
             elif msg_type in ("execute_result", "display_data"):
@@ -1197,6 +1331,8 @@ class NotebookSession:
     def cmd_interrupt(self, _msg: dict[str, Any]) -> dict[str, Any]:
         with self.lock:
             km = self._km
+            for info in self._running_msgs.values():
+                info["interrupted"] = True
         if km is None or not km.is_alive():
             return {"ok": False, "error": "kernel is not running"}
         try:
@@ -1206,7 +1342,7 @@ class NotebookSession:
             return {"ok": False, "error": str(exc)}
 
     def cmd_restart(self, _msg: dict[str, Any]) -> dict[str, Any]:
-        self._stop_kernel()
+        stopped = self._stop_kernel()
         with self.lock:
             self.exec_state.clear()
             self.exec_count_to_cell.clear()
@@ -1216,10 +1352,18 @@ class NotebookSession:
                 cell["duration_ms"] = None
                 cell["has_error"] = False
             self._recompute_dag()
-        self._emit_all_statuses()
+        self._emit_all_statuses(aborted=stopped)
         self._emit_dag_status()
-        self.broadcast_sse("full", self.render_notebook_html())
-        return {"ok": True}
+        self._broadcast_full()
+        reply: dict[str, Any] = {"ok": True, "stopped": sorted(stopped)}
+        # As in Jupyter, a restart leaves a new kernel up and idle.
+        try:
+            self._ensure_kernel()
+            reply["started"] = True
+        except Exception as exc:
+            reply["started"] = False
+            reply["error"] = str(exc)
+        return reply
 
     def cmd_kernels(self, _msg: dict[str, Any]) -> dict[str, Any]:
         try:

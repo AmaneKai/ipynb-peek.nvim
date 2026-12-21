@@ -796,13 +796,32 @@ function M.buffer_to_json(bufnr)
   return M.encode_notebook(nb)
 end
 
+local function write_in_place(path, content)
+  local fd, open_err = uv.fs_open(path, "w", tonumber("644", 8))
+  if not fd then
+    error("failed to open file: " .. tostring(open_err))
+  end
+  local ok_w, write_err = uv.fs_write(fd, content, 0)
+  uv.fs_close(fd)
+  if not ok_w then
+    error("failed to write file: " .. tostring(write_err))
+  end
+end
+
 local function atomic_write(path, content)
   -- The rename would replace a symlink with a regular file, so write to its target.
   path = vim.fn.resolve(path)
   local stat = uv.fs_stat(path)
+  -- It would also cut the file's other hard links.
+  if stat and stat.nlink > 1 then
+    return write_in_place(path, content)
+  end
   local tmp = path .. ".ipynb-peek.tmp." .. tostring(uv.hrtime())
   local fd, open_err = uv.fs_open(tmp, "w", tonumber("644", 8))
-  if not fd then
+  if not fd and stat then
+    -- A directory the user cannot write to may still hold a file they can.
+    return write_in_place(path, content)
+  elseif not fd then
     error("failed to open temp file: " .. tostring(open_err))
   end
   if stat then

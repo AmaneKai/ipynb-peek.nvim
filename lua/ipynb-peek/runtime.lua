@@ -17,8 +17,8 @@ function M.new()
     busy_since = {},
     --- 0-based cell index -> { edited = bool, reasons = [{ from, symbols, kind }] }
     stale = {},
-    --- { name = string|nil, running = boolean }
-    kernel = { name = nil, running = false },
+    --- { name = string|nil, running = boolean, starting = boolean }
+    kernel = { name = nil, running = false, starting = false },
   }, Runtime)
 end
 
@@ -73,7 +73,7 @@ function Runtime:stale_count()
 end
 
 function Runtime:set_kernel(info)
-  self.kernel = { name = info.name, running = info.running == true }
+  self.kernel = { name = info.name, running = info.running == true, starting = info.starting == true }
 end
 
 function Runtime:busy()

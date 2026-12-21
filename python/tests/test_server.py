@@ -416,6 +416,150 @@ class TestLiveOutputs(unittest.TestCase):
         self.assertEqual([e["outputs"][0]["text"] for e in running], ["0\n1\n", "0\n1\n2\n3\n"])
         self.assertEqual(self._reported()[-1]["outputs"][0]["text"], "0\n1\n2\n3\n")
 
+    def test_preview_renders_a_burst_once_and_ends_on_the_final_state(self):
+        sse = self.session.add_sse_client()
+        self.session._running_msgs["m1"] = {"index": 0, "code_hash": "h", "start_time": 0.0}
+        with mock.patch.object(
+            server.render, "render_cell_html", wraps=server.render.render_cell_html
+        ) as renders:
+            self._iopub("status", execution_state="busy")
+            for i in range(300):
+                self._iopub("display_data", data={"text/html": f"<p>{i}</p>"}, metadata={})
+            self.session._flush_preview()
+            self.now += server.LIVE_OUTPUTS_INTERVAL
+            self.session._flush_preview()
+            self._iopub("status", execution_state="idle")
+            self.session._flush_preview()
+        self.assertLessEqual(renders.call_count, 3)
+        self.assertEqual(self.session._preview_due, {})
+        event, data = sse.get_nowait()
+        self.assertEqual(event, "cell")
+        self.assertIn("<p>299</p>", json.loads(data)["html"])
+
+
+class TestRestart(unittest.TestCase):
+    """A restart says which runs it cut and leaves a new kernel up."""
+
+    def setUp(self):
+        self.events: list[dict] = []
+        self.session = server.NotebookSession(emit_fn=lambda e: self.events.append(copy.deepcopy(e)))
+        self.session.cmd_render(
+            {"cells": [{"cell_type": "code", "source": "a"}, {"cell_type": "code", "source": "b"}]}
+        )
+
+    def tearDown(self):
+        self.session.close()
+
+    def test_cut_and_queued_runs_are_not_completed_and_a_kernel_starts(self):
+        self.session._running_msgs["m1"] = {"index": 0, "code_hash": "h", "start_time": 0.0}
+        self.session._running_msgs["m2"] = {"index": 1, "code_hash": "h", "start_time": 0.0}
+        for msg_type, content in (
+            ("status", {"execution_state": "busy"}),
+            ("execute_input", {"execution_count": 1}),
+            ("stream", {"name": "stdout", "text": "slow 1\n"}),
+        ):
+            self.session._handle_iopub_msg(
+                {"parent_header": {"msg_id": "m1"}, "msg_type": msg_type, "content": content}
+            )
+        with mock.patch.object(self.session, "_ensure_kernel") as ensure:
+            reply = self.session.cmd_restart({})
+        ensure.assert_called_once_with()
+        self.assertEqual(reply, {"ok": True, "stopped": [0, 1], "started": True})
+        cut = [e for e in self.events if e.get("type") == "cell_outputs"][-1]
+        self.assertEqual((cut["index"], cut["execution_count"]), (0, None))
+        self.assertEqual(cut["outputs"][0]["text"], "slow 1\n")
+        statuses = [e for e in self.events if e.get("type") == "cells_status"][-1]["cells"]
+        self.assertEqual([s.get("aborted") for s in statuses], [True, True])
+
+    def test_says_when_the_new_kernel_does_not_start(self):
+        with mock.patch.object(self.session, "_ensure_kernel", side_effect=RuntimeError("no kernel")):
+            reply = self.session.cmd_restart({})
+        self.assertEqual(reply, {"ok": True, "stopped": [], "started": False, "error": "no kernel"})
+
+    def test_a_stopped_kernels_loop_leaves_the_next_kernel_alone(self):
+        old_km, new_km = mock.Mock(), mock.Mock()
+        self.session._km, self.session._kc = new_km, mock.Mock()
+        self.session._handle_kernel_death(old_km)
+        self.assertIs(self.session._km, new_km)
+        new_km.shutdown_kernel.assert_not_called()
+        self.session._km = self.session._kc = None
+
+
+class TestExecuteReply(unittest.TestCase):
+    """The kernel's execute_reply says whether a finished request ran."""
+
+    def setUp(self):
+        self.events: list[dict] = []
+        self.session = server.NotebookSession(emit_fn=lambda e: self.events.append(copy.deepcopy(e)))
+        old = {"output_type": "stream", "name": "stdout", "text": "old\n"}
+        self.session.cmd_render(
+            {"cells": [{"cell_type": "code", "source": "x = 1", "execution_count": 7, "outputs": [old]}]}
+        )
+        self.replies: list[dict] = []
+        self.kc = mock.Mock()
+        self.kc.get_shell_msg.side_effect = self._shell_msg
+        self.session._kc = self.kc
+
+    def tearDown(self):
+        self.session._kc = self.session._km = None
+        self.session.close()
+
+    def _shell_msg(self, timeout: float) -> dict:
+        if not self.replies:
+            raise queue.Empty
+        return self.replies.pop(0)
+
+    def _reply(self, status: str, **content):
+        content["status"] = status
+        self.replies.append(
+            {"msg_type": "execute_reply", "parent_header": {"msg_id": "p"}, "content": content}
+        )
+
+    def _queue(self):
+        self.session._running_msgs["p"] = {"index": 0, "code_hash": "h", "start_time": 0.0}
+
+    def _run(self, *msgs: tuple[str, dict]) -> dict:
+        busy, idle = ("status", {"execution_state": "busy"}), ("status", {"execution_state": "idle"})
+        for msg_type, content in (busy, *msgs, idle):
+            msg = {"parent_header": {"msg_id": "p"}, "msg_type": msg_type, "content": content}
+            self.session._await_execute_reply(self.kc, msg)
+            self.session._handle_iopub_msg(msg)
+        return [e for e in self.events if e.get("type") == "cell_status"][-1]
+
+    def test_silent_cell_on_a_kernel_without_execute_input_ran(self):
+        self._queue()
+        self._reply("ok", execution_count=3)
+        status = self._run()
+        self.assertNotIn("aborted", status)
+        self.assertEqual(status["execution_count"], 3)
+        self.assertEqual(self.session.cells[0]["outputs"], [])
+
+    def test_cell_that_catches_the_interrupt_ran(self):
+        self._queue()
+        self.session._running_msgs["p"]["interrupted"] = True
+        self._reply("ok", execution_count=8)
+        caught = ("stream", {"name": "stdout", "text": "caught\n"})
+        status = self._run(("execute_input", {"execution_count": 8}), caught)
+        self.assertNotIn("aborted", status)
+        self.assertEqual((status["execution_count"], status["has_error"]), (8, False))
+
+    def test_aborted_reply_leaves_the_cell_as_it_was(self):
+        self._queue()
+        self._reply("aborted")
+        status = self._run()
+        self.assertTrue(status["aborted"])
+        self.assertEqual(status["execution_count"], 7)
+        self.assertEqual(self.session.cells[0]["outputs"][0]["text"], "old\n")
+
+    def test_without_a_reply_an_interrupt_with_no_error_means_the_code_did_not_run(self):
+        self._queue()
+        self.session._km = mock.Mock()
+        self.assertTrue(self.session.cmd_interrupt({})["ok"])
+        with mock.patch.object(server, "EXECUTE_REPLY_WAIT", 0.05):
+            status = self._run(("execute_input", {"execution_count": 8}))
+        self.assertTrue(status["aborted"])
+        self.assertIsNone(status["execution_count"])
+
 
 class TestInputRequest(unittest.TestCase):
     """input() reaches Neovim and the preview; the first answer goes to the kernel."""

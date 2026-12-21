@@ -74,3 +74,11 @@ describe("status.virt_text_for", function()
     assert.are.equal("  [1]  ⚠ stale (edited)", text)
   end)
 end)
+
+describe("a run that did not complete", function()
+  it("shows as not completed, with no success mark or count", function()
+    local info = { status = "idle", execution_count = 4, aborted = true }
+    assert.are.same({ sign_text = "!", hl_group = "DiagnosticWarn" }, status.icon_for(info, nil))
+    assert.are.equal("  not completed", status.virt_text_for(info, nil))
+  end)
+end)
